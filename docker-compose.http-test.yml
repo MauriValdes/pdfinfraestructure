@@ -1,0 +1,94 @@
+name: pdf-http-test
+
+services:
+  db:
+    image: mongo:8.0
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:?Defina MONGO_INITDB_ROOT_USERNAME en .env}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:?Defina MONGO_INITDB_ROOT_PASSWORD en .env}
+    volumes:
+      - mongo_data:/data/db
+      - ./scripts/provision_mongo_users.js:/opt/provision_mongo_users.js:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --eval 'db.runCommand(\"ping\").ok' --quiet"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - db_net
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 768M
+
+  crud-service:
+    image: pdfinfraestructure-crud-service:latest
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      MONGO_URL: ${MONGO_TEST_URL_DOCKER:?Defina MONGO_TEST_URL_DOCKER en .env}
+      MONGO_DB_DEV: pdf_database_test
+      MONGO_COLLECTION: ${MONGO_COLLECTION:-processed_pdfs}
+      MAX_FILE_SIZE_MB: ${MAX_FILE_SIZE_MB:-5}
+      UPLOAD_LEASE_SECONDS: ${UPLOAD_LEASE_SECONDS:-120}
+      UPLOAD_LEASE_RENEW_INTERVAL_SECONDS: ${UPLOAD_LEASE_RENEW_INTERVAL_SECONDS:-30}
+      EXTRACT_SERVICE_URL: http://extract-service-disabled.invalid
+      EXTRACT_SERVICE_TIMEOUT: ${EXTRACT_SERVICE_TIMEOUT:-30}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - app_net
+      - db_net
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  gateway-service:
+    image: pdfinfraestructure-gateway-service:latest
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      crud-service:
+        condition: service_healthy
+    environment:
+      MS3_URL: http://crud-service:8000
+      MS3_TIMEOUT: ${MS3_TIMEOUT:-40}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "127.0.0.1:${HTTP_TEST_HOST_PORT:-18080}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - app_net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+networks:
+  app_net:
+    driver: bridge
+  db_net:
+    driver: bridge
+    internal: true
+
+volumes:
+  mongo_data:

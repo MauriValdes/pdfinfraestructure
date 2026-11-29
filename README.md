@@ -149,6 +149,114 @@ docker compose -f docker-compose.integration.yml up -d --scale extract-service=5
 Traefik interno descubre cada contenedor MS2 mediante Docker provider y balancea
 entre sus réplicas saludables. No se configura autoscaling ni Swarm.
 
+## Entorno HTTP aislado (MS1 + MS3 + MongoDB)
+
+`docker-compose.http-test.yml` crea el proyecto Compose `pdf-http-test`,
+independiente del entorno integrado. Solo publica MS1 en
+`127.0.0.1:${HTTP_TEST_HOST_PORT:-18080}`; MongoDB y MS3 no publican puertos.
+Usa una red de aplicación compartida por Gateway/MS3 y una red interna
+compartida por MS3/MongoDB. El volumen MongoDB es propio del proyecto. No
+incluye MS2, worker, Traefik, Redis ni Consul.
+
+El Gateway apunta de forma fija a `http://crud-service:8000` en este proyecto.
+MS3 usa `MONGO_TEST_URL_DOCKER` como `MONGO_URL`, fija `MONGO_DB_DEV` a
+`pdf_database_test` y no recibe `MONGO_TEST_URL`. Las referencias de imagen
+esperadas son `pdfinfraestructure-gateway-service:latest` y
+`pdfinfraestructure-crud-service:latest`, que son los nombres locales
+generados por el Compose integrado con el nombre de proyecto predeterminado.
+Este entorno no construye ni publica imágenes; compruebe que esas etiquetas
+existan localmente antes del arranque.
+
+### Inicialización y arranque manual
+
+No use `docker-compose.integration.yml` para este procedimiento. Desde
+`pdfinfraestructure/`, valide el Compose sin mostrar la configuración
+interpolada:
+
+```powershell
+docker compose --env-file .env -p pdf-http-test -f docker-compose.http-test.yml config --quiet
+```
+
+Inicie únicamente la instancia nueva de MongoDB y espere a que su healthcheck
+indique `healthy`:
+
+```powershell
+docker compose --env-file .env -p pdf-http-test -f docker-compose.http-test.yml up -d db
+docker compose --env-file .env -p pdf-http-test -f docker-compose.http-test.yml ps db
+```
+
+El script existente `scripts/provision_mongo_users.js` se monta solo como
+archivo de lectura en el contenedor `db`; no se monta el directorio de datos ni
+ningún recurso del MongoDB integrado. Ejecútelo dentro de este contenedor,
+autenticándose como root en `admin`. Sustituya el marcador de usuario por el
+valor local de `MONGO_INITDB_ROOT_USERNAME`; `mongosh` solicita la contraseña
+sin incluirla en el comando. El propio script solicita de forma oculta las
+contraseñas de las cuentas nuevas:
+
+```powershell
+docker compose --env-file .env -p pdf-http-test -f docker-compose.http-test.yml exec db mongosh --host 127.0.0.1 --username "<MONGO_INITDB_ROOT_USERNAME>" --password --authenticationDatabase admin /opt/provision_mongo_users.js
+```
+
+El script es idempotente y valida que `pdf_ms3_test` tenga exclusivamente el
+rol `readWrite` sobre `pdf_database_test`; también verifica la cuenta
+`pdf_ms3_app` sobre `pdf_database_dev`. Ambas cuentas se crean dentro de esta
+instancia MongoDB aislada. **MS3 en el entorno HTTP usa exclusivamente
+`pdf_ms3_test`** mediante `MONGO_TEST_URL_DOCKER`; no se inyectan la URI ni las
+credenciales de `pdf_ms3_app`.
+
+Verifique el rol autenticándose como `pdf_ms3_test`. El comando solicita la
+contraseña interactivamente y muestra únicamente los roles. Compruebe además
+el acceso positivo a la base de testing:
+
+```powershell
+docker compose --env-file .env -p pdf-http-test -f docker-compose.http-test.yml exec db mongosh --host 127.0.0.1 --username pdf_ms3_test --password --authenticationDatabase pdf_database_test --eval "db.runCommand({connectionStatus: 1, showPrivileges: true}).authInfo.authenticatedUserRoles"
+docker compose --env-file .env -p pdf-http-test -f docker-compose.http-test.yml exec db mongosh --host 127.0.0.1 --username pdf_ms3_test --password --authenticationDatabase pdf_database_test --eval "const r = db.getSiblingDB('pdf_database_test').runCommand({listCollections: 1, nameOnly: true}); if (r.ok !== 1) quit(2); print('Acceso a pdf_database_test confirmado')"
+```
+
+Compruebe también que la misma cuenta no puede listar colecciones de
+`pdf_database_dev`. Se acepta únicamente el código MongoDB 13 (`Unauthorized`),
+tanto si el comando devuelve ese resultado como si `mongosh` lanza una
+excepción. El acceso permitido y cualquier otro error terminan con código
+distinto de cero:
+
+```powershell
+docker compose --env-file .env -p pdf-http-test -f docker-compose.http-test.yml exec db mongosh --host 127.0.0.1 --username pdf_ms3_test --password --authenticationDatabase pdf_database_test --eval "let denied = false; try { const r = db.getSiblingDB('pdf_database_dev').runCommand({listCollections: 1, nameOnly: true}); denied = r.ok === 0 && r.code === 13; } catch (e) { denied = e.code === 13; } if (!denied) { print('ERROR: acceso permitido o error distinto de Unauthorized'); quit(2); } print('Acceso a pdf_database_dev denegado como se esperaba')"
+```
+
+Después del aprovisionamiento, arranque MS3 y Gateway:
+
+```powershell
+docker compose --env-file .env -p pdf-http-test -f docker-compose.http-test.yml up -d crud-service gateway-service
+docker compose --env-file .env -p pdf-http-test -f docker-compose.http-test.yml ps
+```
+
+Verifique que la sesión de la cuenta de pruebas muestra únicamente el rol
+`readWrite` en la base de pruebas y que una operación sobre
+`pdf_database_dev` es denegada. La disponibilidad pública local queda en
+`http://127.0.0.1:18080` por defecto; `HTTP_TEST_HOST_PORT` permite cambiar el
+puerto. El worker continúa deshabilitado, por lo que este entorno verifica la
+recepción y las consultas HTTP, no la extracción asíncrona.
+
+### Detener o eliminar el entorno HTTP aislado
+
+Para detener únicamente los servicios del proyecto HTTP y conservar los datos
+de MongoDB:
+
+```powershell
+docker compose --env-file .env -p pdf-http-test -f docker-compose.http-test.yml stop
+```
+
+Para eliminar únicamente los contenedores, las redes del proyecto y su volumen
+MongoDB:
+
+```powershell
+docker compose --env-file .env -p pdf-http-test -f docker-compose.http-test.yml down --volumes
+```
+
+**`down --volumes` elimina permanentemente el volumen de testing y todos sus
+datos.** No afecta el volumen ni los contenedores del entorno integrado, cuyo
+proyecto y archivo Compose son distintos.
+
 ## Compose individuales
 
 Los Compose individuales de MS2 y MS3 son para desarrollo independiente y no
