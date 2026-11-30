@@ -124,6 +124,16 @@ Para Compose individual, indicar explícitamente el archivo central con
 `--env-file ../pdfinfraestructure/.env` al ejecutar desde el repositorio del
 servicio. El Compose integrado debe ejecutarse desde `pdfinfraestructure/`.
 
+## Validación runtime HTTP TEST
+
+La validación de identidad de `docker-compose.http-test.yml` es de solo lectura.
+Por defecto ejecuta Docker como el usuario actual. En WSL, si el operador ya
+autorizó el uso de `sudo`, la modalidad se selecciona explícitamente con
+`HTTP_TEST_DOCKER_MODE=sudo`; el runner invoca `sudo -n docker` y nunca solicita
+una contraseña ni cambia automáticamente de modalidad. Antes de la ejecución,
+el operador puede autorizar/cachear sudo desde su terminal con `sudo -v`.
+No ejecute pytest como root.
+
 ## Ejecutar el despliegue integrado
 
 Desde la carpeta `pdfinfraestructure/`:
@@ -166,6 +176,116 @@ esperadas son `pdfinfraestructure-gateway-service:latest` y
 generados por el Compose integrado con el nombre de proyecto predeterminado.
 Este entorno no construye ni publica imágenes; compruebe que esas etiquetas
 existan localmente antes del arranque.
+
+### Runner de pruebas HTTP TEST
+
+El runner de `tests/` automatiza el contrato HTTP de recepción y consulta de
+PDFs en un entorno aislado MS1 + MS3 + MongoDB. No incluye MS2 ni activa el
+worker. El proyecto Compose, sus redes y su volumen son independientes del
+entorno integrado; el único puerto publicado es
+`127.0.0.1:18080` (o el valor explícito de `HTTP_TEST_HOST_PORT`). MongoDB y
+MS3 no publican puertos. MS3 usa únicamente `pdf_database_test` y el usuario
+de prueba `pdf_ms3_test`; no se debe usar DEV.
+
+El runner espera que el operador haya preparado y arrancado previamente el
+proyecto `pdf-http-test` siguiendo los pasos anteriores, que las imágenes
+locales estén disponibles y que MS3 y Gateway estén listos. No inicia,
+reinicia, recrea ni detiene contenedores. La validación runtime comprueba de
+forma fail-closed la identidad observada antes de abrir el cliente HTTP real.
+Este cliente solo usa `http://127.0.0.1:18080`, no hereda proxies del entorno,
+no sigue redirecciones y no reintenta solicitudes.
+
+#### Entorno y pruebas locales
+
+Se requiere Python 3.12 o posterior y `uv`. Desde `pdfinfraestructure/`,
+preparar el entorno bloqueado:
+
+```powershell
+uv sync --locked
+uv run --locked pytest -q
+```
+
+En WSL, se puede mantener el entorno fuera del repositorio:
+
+```bash
+export UV_PROJECT_ENVIRONMENT="$HOME/.venvs/pdfinfraestructure"
+uv sync --locked
+uv run --locked pytest -q
+```
+
+La ejecución predeterminada excluye `integration_http` y `resilience`; las
+pruebas locales no requieren Docker, MongoDB ni servicios HTTP.
+
+#### Pruebas HTTP reales autorizadas
+
+El marcador por sí solo no autoriza operaciones reales. La suite requiere
+`PDF_HTTP_TESTS=1`, valida el runtime y espera readiness efectiva de MS3 y
+Gateway antes de ejecutar escenarios. Use solamente la modalidad Docker
+correspondiente al operador:
+
+Windows/PowerShell, Docker accesible directamente:
+
+```powershell
+$env:PDF_HTTP_TESTS = "1"
+Remove-Item Env:HTTP_TEST_DOCKER_MODE -ErrorAction SilentlyContinue
+uv run --locked pytest -m integration_http -q
+Remove-Item Env:PDF_HTTP_TESTS
+```
+
+WSL, Docker accesible directamente:
+
+```bash
+PDF_HTTP_TESTS=1 \
+UV_PROJECT_ENVIRONMENT="$HOME/.venvs/pdfinfraestructure" \
+uv run --locked pytest -m integration_http -q
+```
+
+WSL, modalidad `sudo` autorizada por el operador (no ejecutar pytest como
+root):
+
+```bash
+sudo -v
+PDF_HTTP_TESTS=1 \
+HTTP_TEST_DOCKER_MODE=sudo \
+UV_PROJECT_ENVIRONMENT="$HOME/.venvs/pdfinfraestructure" \
+uv run --locked pytest -m integration_http -q
+```
+
+Los cinco casos cubren recepción/ticket y Location, lectura `pending`,
+idempotencia, persistencia y recuperación GridFS, entradas inválidas,
+listado, IDs y métodos públicos restringidos. Cada escenario genera un PDF e
+ID propios, registra su checksum antes del POST y comprueba que no existan
+datos previos con ese checksum. La limpieza se limita a IDs aceptados con
+`202` y documentos/archivos cuyo checksum, nombre, estado y metadatos
+confirman propiedad. No realiza borrados globales. Si la carga o la propiedad
+son inciertas, conserva el recurso y advierte para revisión; la eliminación de
+fixtures no es atómica entre MongoDB y GridFS.
+
+La modalidad de resiliencia tiene opt-in separado (`PDF_HTTP_RESILIENCE=1`)
+y no forma parte del comando de la suite funcional. Las nueve comprobaciones
+de resiliencia ya aprobadas se mantienen como validación manual; no se amplían
+en este cierre.
+
+#### Resultado y limitaciones conocidas
+
+Resultados confirmados por el operador para el cierre de Etapa 2: 114 pruebas
+locales de infraestructura aprobadas; 5/5 pruebas HTTP reales aprobadas en
+37.85 s; validación runtime correcta y limpieza sin advertencias. Se
+preservaron los dos documentos manuales existentes y sus archivos GridFS.
+
+Pendiente como backlog no bloqueante (sin implementar en esta etapa):
+
+- Automatizar resiliencia avanzada, conservando las nueve comprobaciones
+  manuales aprobadas.
+- Simplificar y mantener posteriormente el validador runtime.
+- Evaluar timeouts de MongoDB.
+- Revisar las cabeceras `Date` y `Server` duplicadas observadas manualmente.
+- Corregir en el futuro el mensaje de PDF corrupto que menciona extracción
+  durante la validación.
+- Hacer atómica o reconciliable la limpieza de fixtures entre MongoDB y
+  GridFS.
+- Implementar la reconciliación y limpieza automática de la aplicación en la
+  Etapa 6.
 
 ### Inicialización y arranque manual
 
