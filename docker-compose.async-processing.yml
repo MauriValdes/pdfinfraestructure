@@ -38,6 +38,7 @@ services:
       - integration_ms2
     labels:
       - "traefik.enable=true"
+      - "traefik.docker.allownonrunning=true"
       - "proxy.scope=integration-internal"
       - "traefik.docker.network=pdf-async-processing_integration_ms2"
       - "traefik.http.routers.async-ms2.rule=PathPrefix(`/`)"
