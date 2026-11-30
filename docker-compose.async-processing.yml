@@ -1,0 +1,174 @@
+name: pdf-async-processing
+
+services:
+  db:
+    image: mongo:8.0
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${INTEGRATION_MONGO_ROOT_USERNAME:?Set INTEGRATION_MONGO_ROOT_USERNAME}
+      MONGO_INITDB_ROOT_PASSWORD: ${INTEGRATION_MONGO_ROOT_PASSWORD:?Set INTEGRATION_MONGO_ROOT_PASSWORD}
+    volumes:
+      - integration_mongo_data:/data/db
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --username \"$${MONGO_INITDB_ROOT_USERNAME}\" --password \"$${MONGO_INITDB_ROOT_PASSWORD}\" --authenticationDatabase admin --eval 'db.runCommand({ping:1}).ok'"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - integration_db
+
+  extract-service:
+    image: pdfextractext:async-processing
+    build:
+      context: ../pdfextractext
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      MAX_FILE_SIZE_MB: ${MAX_FILE_SIZE_MB:-5}
+      MAX_ADMITTED_EXTRACTIONS: ${MAX_ADMITTED_EXTRACTIONS:-2}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - integration_ms2
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.allownonrunning=true"
+      - "proxy.scope=integration-internal"
+      - "traefik.docker.network=pdf-async-processing_integration_ms2"
+      - "traefik.http.routers.async-ms2.rule=PathPrefix(`/`)"
+      - "traefik.http.routers.async-ms2.entrypoints=internal"
+      - "traefik.http.services.async-ms2.loadbalancer.server.port=8000"
+
+  crud-service:
+    image: pdfcrudservice:async-processing
+    build:
+      context: ../pdfcrudservice
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      MONGO_URL: "mongodb://${INTEGRATION_MONGO_ROOT_USERNAME:?Set INTEGRATION_MONGO_ROOT_USERNAME}:${INTEGRATION_MONGO_ROOT_PASSWORD:?Set INTEGRATION_MONGO_ROOT_PASSWORD}@db:27017/pdf_async_processing?authSource=admin"
+      MONGO_DB_DEV: pdf_async_processing
+      MONGO_COLLECTION: processed_pdfs
+      EXTRACT_SERVICE_URL: http://traefik-internal:8080
+      EXTRACT_SERVICE_TIMEOUT: ${EXTRACT_SERVICE_TIMEOUT:-30}
+      UPLOAD_LEASE_SECONDS: ${UPLOAD_LEASE_SECONDS:-120}
+      UPLOAD_LEASE_RENEW_INTERVAL_SECONDS: ${UPLOAD_LEASE_RENEW_INTERVAL_SECONDS:-30}
+      MAX_FILE_SIZE_MB: ${MAX_FILE_SIZE_MB:-5}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready')"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - integration_app
+      - integration_ms2
+      - integration_db
+
+  worker:
+    image: pdfcrudservice:async-processing
+    profiles: ["worker"]
+    command: ["uv", "run", "--no-sync", "python", "-m", "src.worker"]
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      MONGO_URL: "mongodb://${INTEGRATION_MONGO_ROOT_USERNAME:?Set INTEGRATION_MONGO_ROOT_USERNAME}:${INTEGRATION_MONGO_ROOT_PASSWORD:?Set INTEGRATION_MONGO_ROOT_PASSWORD}@db:27017/pdf_async_processing?authSource=admin"
+      MONGO_DB_DEV: pdf_async_processing
+      MONGO_COLLECTION: processed_pdfs
+      EXTRACT_SERVICE_URL: http://traefik-internal:8080
+      PDF_WORKER_ENABLED: ${PDF_WORKER_ENABLED:-false}
+      PDF_WORKER_MS2_TIMEOUT_SECONDS: ${PDF_WORKER_MS2_TIMEOUT_SECONDS:-40}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    networks:
+      - integration_ms2
+      - integration_db
+
+  traefik-internal:
+    image: traefik:v3.7.13
+    restart: unless-stopped
+    command:
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--providers.docker.constraints=Label(`proxy.scope`,`integration-internal`)"
+      - "--entrypoints.internal.address=:8080"
+      - "--api=false"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - integration_ms2
+
+  traefik-public:
+    image: traefik:v3.7.13
+    restart: unless-stopped
+    command:
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--providers.docker.constraints=Label(`proxy.scope`,`integration-public`)"
+      - "--entrypoints.web.address=:80"
+      - "--api=false"
+    ports:
+      - "127.0.0.1:${ASYNC_PROCESSING_PORT:-18081}:80"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - integration_public
+    depends_on:
+      gateway-service:
+        condition: service_healthy
+
+  gateway-service:
+    image: pdfapigateway:async-processing
+    build:
+      context: ../pdfapigateway
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      crud-service:
+        condition: service_healthy
+    environment:
+      MS3_URL: http://crud-service:8000
+      MS3_TIMEOUT: ${MS3_TIMEOUT:-40}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - integration_public
+      - integration_app
+    labels:
+      - "traefik.enable=true"
+      - "proxy.scope=integration-public"
+      - "traefik.docker.network=pdf-async-processing_integration_public"
+      - "traefik.http.routers.async-ms1.rule=PathPrefix(`/`)"
+      - "traefik.http.routers.async-ms1.entrypoints=web"
+      - "traefik.http.services.async-ms1.loadbalancer.server.port=8000"
+
+networks:
+  integration_public:
+    driver: bridge
+  integration_app:
+    driver: bridge
+  integration_ms2:
+    driver: bridge
+    internal: true
+  integration_db:
+    driver: bridge
+    internal: true
+
+volumes:
+  integration_mongo_data:
