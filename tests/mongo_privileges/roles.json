@@ -3,6 +3,7 @@
   "server": "MongoDB 8.0.38 (or locally verified compatible 8.0 image)",
   "identities": {
     "application": {
+      "roleName": "pdfinfra_application_v1",
       "users": ["pdf_ms3_app"],
       "databases": ["pdf_database_dev"],
       "purpose": "Shared MS3 API, worker and maintenance runtime identity.",
@@ -22,6 +23,7 @@
       ]
     },
     "backup": {
+      "roleName": "pdfinfra_backup_v1",
       "users": ["pdf_mongo_backup"],
       "databases": ["pdf_database_dev"],
       "purpose": "Read-only mongodump of application documents and GridFS collections.",
@@ -45,6 +47,7 @@
       ]
     },
     "restore": {
+      "roleName": "pdfinfra_restore_v1",
       "users": ["pdf_mongo_restore"],
       "databases": ["stage6_restore"],
       "purpose": "Restore into a dedicated isolated database; never an application/runtime identity.",
@@ -68,6 +71,7 @@
       ]
     },
     "testing": {
+      "roleName": "pdfinfra_testing_v1",
       "users": ["pdf_ms3_test"],
       "databases": ["pdf_database_test"],
       "purpose": "Test identity scoped exclusively to the dedicated test database.",

@@ -16,6 +16,7 @@ const imageDigest =
 const rootUser = "stage6_bootstrap";
 let fixturePort;
 let credentials;
+let fixtureOverrides = {};
 
 function composeEnvironment() {
   return {
@@ -26,6 +27,12 @@ function composeEnvironment() {
     STAGE6_BACKUP_PASSWORD: credentials.backup,
     STAGE6_RESTORE_PASSWORD: credentials.restore,
     STAGE6_TEST_PASSWORD: credentials.testing,
+    STAGE6_INSPECTOR_PASSWORD: credentials.inspector,
+    STAGE6_FIXTURE_SEED_MODE: "matrix",
+    PROVISION_MONGO_ROLE_MATRIX_JSON: "{}",
+    PROVISION_MONGO_CONFIG_JSON: "{}",
+    PROVISION_MONGO_PASSWORDS_JSON: "{}",
+    ...fixtureOverrides,
   };
 }
 
@@ -90,7 +97,10 @@ function compose(args, options = {}) {
   ).stdout.trim();
 }
 
-function mongoEval(username, password, script, { database = "admin" } = {}) {
+function mongoEval(username, password, script, {
+  database = "admin",
+  authDatabase = "admin",
+} = {}) {
   const result = docker(
     [
       "compose",
@@ -108,7 +118,7 @@ function mongoEval(username, password, script, { database = "admin" } = {}) {
       "--password",
       password,
       "--authenticationDatabase",
-      "admin",
+      authDatabase,
       database,
       "--eval",
       script,
@@ -139,7 +149,13 @@ function assertMongoCode13(record) {
   assert.equal(record.code, 13, "failure must carry MongoDB Unauthorized code 13");
 }
 
-function assertUnauthorized(username, password, script, database = "admin") {
+function assertUnauthorized(
+  username,
+  password,
+  script,
+  database = "admin",
+  authDatabase = "admin",
+) {
   const marker = "__STAGE6_AUTH_PROBE__";
   const wrappedScript = `
     try {
@@ -170,7 +186,7 @@ function assertUnauthorized(username, password, script, database = "admin") {
       "--password",
       password,
       "--authenticationDatabase",
-      "admin",
+      authDatabase,
       database,
       "--eval",
       wrappedScript,
@@ -244,7 +260,17 @@ function identityCheck() {
     [`${project}_mongo_config`, `${project}_mongo_data`].sort(),
     "refusing operations unless both data volumes are owned by the fixture project",
   );
-  assert.equal(mounts.length, 3, "refusing operations with unexpected host or volume mounts");
+  assert.equal(mounts.length, 5, "refusing operations with unexpected host or volume mounts");
+  const provisionerMount = mounts.find(
+    (mount) => mount.Type === "bind" && mount.Destination === "/fixture/provision_mongo_users.js",
+  );
+  const matrixMount = mounts.find(
+    (mount) => mount.Type === "bind" && mount.Destination === "/fixture/roles.json",
+  );
+  assert.ok(provisionerMount);
+  assert.ok(matrixMount);
+  assert.equal(provisionerMount.RW, false);
+  assert.equal(matrixMount.RW, false);
   assert.deepEqual(Object.keys(networks), [`${project}_default`]);
   const bindings = ports["27017/tcp"];
   assert.equal(bindings.length, 1);
@@ -551,11 +577,479 @@ test("fixture ownership validation rejects resources outside the unique project"
   );
 });
 
+test("non-destructive provisioner creates, reconciles and safely reruns on isolated MongoDB", {
+  timeout: 900_000,
+}, async () => {
+  fixturePort = await availableLoopbackPort();
+  project = `stage6-provision-${process.pid}-${randomBytes(6).toString("hex")}`;
+  credentials = Object.fromEntries(
+    ["bootstrap", "application", "backup", "restore", "testing", "inspector"].map((name) => [
+      name,
+      randomBytes(32).toString("base64url"),
+    ]),
+  );
+  credentials.legacyApplication = randomBytes(32).toString("base64url");
+  credentials.legacyBackup = randomBytes(32).toString("base64url");
+  const roleMatrix = JSON.parse(
+    readFileSync(new URL("./mongo_privileges/roles.json", import.meta.url), "utf8"),
+  );
+  const provisionConfig = {
+    databases: {
+      application: "provision_app",
+      testing: "pdf_database_test",
+      restore: "provision_restore",
+    },
+    users: {
+      application: "pdf_ms3_app",
+      backup: "pdf_mongo_backup",
+      restore: "pdf_mongo_restore",
+      testing: "pdf_ms3_test",
+    },
+    rotation: {
+      username: "pdf_mongo_backup",
+      confirmation: "ROTATE_PASSWORD:pdf_mongo_backup",
+    },
+  };
+  fixtureOverrides = {
+    STAGE6_FIXTURE_SEED_MODE: "bootstrap-only",
+    PROVISION_MONGO_ROLE_MATRIX_JSON: JSON.stringify(roleMatrix),
+    PROVISION_MONGO_CONFIG_JSON: JSON.stringify(provisionConfig),
+    PROVISION_MONGO_PASSWORDS_JSON: JSON.stringify({
+      pdf_ms3_app: credentials.application,
+      pdf_mongo_backup: credentials.backup,
+      pdf_mongo_backupConfirm: credentials.backup,
+      pdf_mongo_restore: credentials.restore,
+      pdf_ms3_test: credentials.testing,
+    }),
+  };
+
+  try {
+    await runFixtureLifecycle(
+    async () => verifyNoProjectCollision(),
+    async () => compose(["up", "-d", "--wait", "mongo"], { timeout: 120_000 }),
+    async () => {
+      const seed = mongoEval(
+        rootUser,
+        credentials.bootstrap,
+        `const d=db.getSiblingDB("provision_app");
+         d.processed_pdfs.insertOne({_id:"preserved-doc",checksum:"preserve-me"});
+         d.getCollection("fs.files").insertOne({_id:"preserved-file",length:1,chunkSize:1,uploadDate:new Date(),filename:"preserved.pdf"});
+         d.getCollection("fs.chunks").insertOne({_id:"preserved-chunk",files_id:"preserved-file",n:0,data:BinData(0,"YQ==")});
+         d.createRole({role:"unrelated_read_v1",privileges:[{resource:{db:"provision_app",collection:"unrelated"} ,actions:["find"]}],roles:[]});
+         d.createUser({user:"unrelated_principal",pwd:"unrelated-fixture-password-123",roles:[{role:"unrelated_read_v1",db:"provision_app"}]});
+         d.createUser({user:"pdf_ms3_app",pwd:${JSON.stringify(credentials.legacyApplication)},roles:[{role:"readWrite",db:"provision_app"}]});
+         d.createUser({user:"pdf_mongo_backup",pwd:${JSON.stringify(credentials.legacyBackup)},roles:[]});
+         print("PRESERVED_DATA_AND_LEGACY_SEEDED");`,
+      );
+      assert.match(seed, /PRESERVED_DATA_AND_LEGACY_SEEDED/);
+
+      const runProvision = ({ disableRotation = false } = {}) => mongoEval(
+        rootUser,
+        credentials.bootstrap,
+        `if (${disableRotation}) {
+           const config = JSON.parse(process.env.PROVISION_MONGO_CONFIG_JSON);
+           delete config.rotation;
+           process.env.PROVISION_MONGO_CONFIG_JSON = JSON.stringify(config);
+           const passwords = JSON.parse(process.env.PROVISION_MONGO_PASSWORDS_JSON);
+           delete passwords.pdf_mongo_backupConfirm;
+           process.env.PROVISION_MONGO_PASSWORDS_JSON = JSON.stringify(passwords);
+         }
+         assert(load("/fixture/provision_mongo_users.js"));`,
+      );
+      const firstRun = runProvision();
+      assert.match(firstRun, /Provisionamiento completo/);
+      assert.match(firstRun, /Roles reconciliados sin cambiar contraseña: pdf_ms3_app/);
+
+      // Legacy Application migration retains its password. Backup rotation is
+      // separately configured and explicitly confirmed.
+      const migratedLogin = mongoEval(
+        "pdf_ms3_app",
+        credentials.legacyApplication,
+        'assert.equal(db.getSiblingDB("provision_app").processed_pdfs.countDocuments({_id:"preserved-doc"}),1); print("LEGACY_PASSWORD_PRESERVED");',
+        { authDatabase: "provision_app" },
+      );
+      assert.match(migratedLogin, /LEGACY_PASSWORD_PRESERVED/);
+      assert.throws(
+        () => mongoEval(
+          "pdf_ms3_app",
+          credentials.application,
+          'db.runCommand({ping:1})',
+          { authDatabase: "provision_app" },
+        ),
+        /AuthenticationFailed|status 1/,
+      );
+      const rotatedLogin = mongoEval(
+        "pdf_mongo_backup",
+        credentials.backup,
+        'assert.equal(db.runCommand({ping:1}).ok,1); print("EXPLICIT_BACKUP_ROTATION_OK");',
+        { authDatabase: "provision_app" },
+      );
+      assert.match(rotatedLogin, /EXPLICIT_BACKUP_ROTATION_OK/);
+      assert.throws(
+        () => mongoEval(
+          "pdf_mongo_backup",
+          credentials.legacyBackup,
+          'db.runCommand({ping:1})',
+          { authDatabase: "provision_app" },
+        ),
+        /AuthenticationFailed|status 1/,
+      );
+
+      const before = mongoEval(
+        rootUser,
+        credentials.bootstrap,
+        `const app=db.getSiblingDB("provision_app"), test=db.getSiblingDB("pdf_database_test"), restore=db.getSiblingDB("provision_restore");
+         const result={
+           appUsers:app.getUsers().users.map(({user})=>user).sort(),
+           appRoles:app.getRoles({showBuiltinRoles:false}).roles.map(({role})=>role).sort(),
+           testUsers:test.getUsers().users.map(({user})=>user).sort(),
+           restoreUsers:restore.getUsers().users.map(({user})=>user).sort(),
+           docs:app.processed_pdfs.countDocuments({_id:"preserved-doc"}),
+           files:app.getCollection("fs.files").countDocuments({_id:"preserved-file"}),
+           chunks:app.getCollection("fs.chunks").countDocuments({_id:"preserved-chunk"})
+         };
+         print(JSON.stringify(result));`,
+      );
+      const beforeState = JSON.parse(before.split(/\r?\n/).at(-1));
+      assert.equal(beforeState.docs, 1);
+      assert.equal(beforeState.files, 1);
+      assert.equal(beforeState.chunks, 1);
+      assert.ok(beforeState.appUsers.includes("unrelated_principal"));
+      assert.ok(beforeState.appRoles.includes("unrelated_read_v1"));
+
+      const secondRun = runProvision({ disableRotation: true });
+      assert.match(secondRun, /Provisionamiento completo/);
+      assert.doesNotMatch(secondRun, /creado:|reconciliado:/);
+      const after = mongoEval(
+        rootUser,
+        credentials.bootstrap,
+        `const app=db.getSiblingDB("provision_app"), test=db.getSiblingDB("pdf_database_test"), restore=db.getSiblingDB("provision_restore");
+         print(JSON.stringify({
+           appUsers:app.getUsers().users.map(({user})=>user).sort(),
+           appRoles:app.getRoles({showBuiltinRoles:false}).roles.map(({role})=>role).sort(),
+           testUsers:test.getUsers().users.map(({user})=>user).sort(),
+           restoreUsers:restore.getUsers().users.map(({user})=>user).sort(),
+           docs:app.processed_pdfs.countDocuments({_id:"preserved-doc"}),
+           files:app.getCollection("fs.files").countDocuments({_id:"preserved-file"}),
+           chunks:app.getCollection("fs.chunks").countDocuments({_id:"preserved-chunk"})
+         }));`,
+      );
+      assert.deepEqual(JSON.parse(after.split(/\r?\n/).at(-1)), beforeState);
+
+      mongoEval(
+        rootUser,
+        credentials.bootstrap,
+        'assert.equal(db.getSiblingDB("pdf_database_test").runCommand({dropUser:"pdf_ms3_test"}).ok,1); print("PARTIAL_USER_REMOVED_FOR_RECOVERY");',
+      );
+      const recoveredRun = runProvision({ disableRotation: true });
+      assert.match(recoveredRun, /Identidad creada: pdf_ms3_test en pdf_database_test/);
+      assert.match(recoveredRun, /Provisionamiento completo/);
+      const recoveredLogin = mongoEval(
+        "pdf_ms3_test",
+        credentials.testing,
+        'assert.equal(db.runCommand({ping:1}).ok,1); print("PARTIAL_PROVISION_RECOVERED");',
+        { authDatabase: "pdf_database_test" },
+      );
+      assert.match(recoveredLogin, /PARTIAL_PROVISION_RECOVERED/);
+
+      mongoEval(
+        rootUser,
+        credentials.bootstrap,
+        'db.getSiblingDB("admin").createUser({user:"pdf_ms3_test",pwd:"foreign-collision-fixture-123",roles:[]}); print("AUTH_SOURCE_COLLISION_SEEDED");',
+      );
+      assert.throws(
+        () => runProvision({ disableRotation: true }),
+        /authSource incompatible/,
+      );
+      mongoEval(
+        rootUser,
+        credentials.bootstrap,
+        'assert.equal(db.getSiblingDB("admin").runCommand({dropUser:"pdf_ms3_test"}).ok,1); print("AUTH_SOURCE_COLLISION_REMOVED");',
+      );
+
+      const expectedIdentity = [
+        ["application", "pdf_ms3_app", "provision_app"],
+        ["backup", "pdf_mongo_backup", "provision_app"],
+        ["restore", "pdf_mongo_restore", "provision_restore"],
+        ["testing", "pdf_ms3_test", "pdf_database_test"],
+      ];
+      for (const [kind, username, namespace] of expectedIdentity) {
+        const effective = mongoEval(
+          rootUser,
+          credentials.bootstrap,
+          `const r=db.getSiblingDB("${namespace}").runCommand({usersInfo:[{user:"${username}",db:"${namespace}"}],showPrivileges:true}); assert.equal(r.users.length,1); print(JSON.stringify(r.users[0]));`,
+        );
+        const user = JSON.parse(effective.split(/\r?\n/).at(-1));
+        assert.deepEqual(user.roles, [{ role: roleMatrix.identities[kind].roleName, db: namespace }]);
+        assert.ok(user.inheritedRoles.every(({ db: roleDb }) => roleDb === namespace));
+        const sourceIdentity = kind === "testing" ? "application" : kind;
+        const expectedPrivileges = roleMatrix.identities[sourceIdentity].privileges.map(
+          ({ resource, actions }) => ({
+            resource: { ...resource, db: namespace },
+            actions: [...actions].sort(),
+          }),
+        ).sort((left, right) =>
+          JSON.stringify(left.resource).localeCompare(JSON.stringify(right.resource)),
+        );
+        const actualPrivileges = user.inheritedPrivileges.map(({ resource, actions }) => ({
+          resource,
+          actions: [...actions].sort(),
+        })).sort((left, right) =>
+          JSON.stringify(left.resource).localeCompare(JSON.stringify(right.resource)),
+        );
+        assert.deepEqual(actualPrivileges, expectedPrivileges, `${kind} effective privileges must exactly match the matrix`);
+        assert.ok(actualPrivileges.every(({ resource }) =>
+          resource.db === namespace && resource.cluster !== true && resource.anyResource !== true));
+      }
+      assertUnauthorized(
+        "pdf_ms3_app",
+        credentials.legacyApplication,
+        'db.getSiblingDB("pdf_database_test").runCommand({find:"processed_pdfs",filter:{}})',
+        "admin",
+        "provision_app",
+      );
+      assertUnauthorized(
+        "pdf_ms3_test",
+        credentials.testing,
+        'db.getSiblingDB("provision_app").runCommand({find:"processed_pdfs",filter:{}})',
+        "admin",
+        "pdf_database_test",
+      );
+      assertUnauthorized(
+        "pdf_mongo_backup",
+        credentials.backup,
+        'db.getSiblingDB("provision_app").processed_pdfs.insertOne({checksum:"backup-must-not-write"})',
+        "admin",
+        "provision_app",
+      );
+      assertUnauthorized(
+        "pdf_mongo_restore",
+        credentials.restore,
+        'db.getSiblingDB("provision_app").processed_pdfs.findOne()',
+        "admin",
+        "provision_restore",
+      );
+      const backupUri =
+        `mongodb://pdf_mongo_backup:${credentials.backup}@mongo:27017/provision_app?authSource=provision_app`;
+      const dumpResult = runTool("mongodump", [
+        `--uri=${backupUri}`,
+        "--db=provision_app",
+        "--archive=/artifacts/provision.archive.gz",
+        "--gzip",
+      ]);
+      assert.match(`${dumpResult.stdout}\n${dumpResult.stderr}`, /processed_pdfs/i);
+      const restoreUri =
+        `mongodb://pdf_mongo_restore:${credentials.restore}@mongo:27017/?authSource=provision_restore`;
+      const restoreResult = runTool("mongorestore", [
+        `--uri=${restoreUri}`,
+        "--nsInclude=provision_app.*",
+        "--nsFrom=provision_app.*",
+        "--nsTo=provision_restore.*",
+        "--drop",
+        "--archive=/artifacts/provision.archive.gz",
+        "--gzip",
+        "--stopOnError",
+      ]);
+      assert.match(`${restoreResult.stdout}\n${restoreResult.stderr}`, /processed_pdfs/i);
+      const restoredOutput = mongoEval(
+        rootUser,
+        credentials.bootstrap,
+        `const restored=db.getSiblingDB("provision_restore");
+         print(JSON.stringify({
+           collections:restored.getCollectionNames().sort(),
+           docs:restored.processed_pdfs.countDocuments({_id:"preserved-doc"}),
+           files:restored.getCollection("fs.files").countDocuments({_id:"preserved-file"}),
+           chunks:restored.getCollection("fs.chunks").countDocuments({_id:"preserved-chunk"})
+         }));`,
+      );
+      const restoredState = JSON.parse(restoredOutput.split(/\r?\n/).at(-1));
+      assert.equal(restoredState.docs, 1, JSON.stringify(restoredState));
+      assert.equal(restoredState.files, 1, JSON.stringify(restoredState));
+      assert.equal(restoredState.chunks, 1, JSON.stringify(restoredState));
+
+      mongoEval(
+        rootUser,
+        credentials.bootstrap,
+        `const testDb=db.getSiblingDB("pdf_database_test");
+         testDb.createRole({
+           role:"stage6IndexInspection",
+           privileges:[{
+             resource:{db:"pdf_database_test",collection:"processed_pdfs"},
+             actions:["listIndexes"]
+           }],
+           roles:[]
+         });
+         testDb.createUser({
+           user:"pdf_ms3_test_inspector",
+           pwd:${JSON.stringify(credentials.inspector)},
+           roles:[{role:"stage6IndexInspection",db:"pdf_database_test"}]
+         });
+         print("LIMITED_INDEX_INSPECTOR_READY");`,
+      );
+
+      const ms3RuntimeScript = `
+import asyncio
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import httpx
+import fitz
+from fastapi.testclient import TestClient
+from motor.motor_asyncio import AsyncIOMotorClient
+from src.main import app
+from src.database.mongodb import MongoDB
+from src.worker.worker_lifecycle import WorkerLifecycle
+from src.worker.worker_runner import ProcessingWorker
+
+class ExtractionHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(length)
+        body = json.dumps({"content": "limited-user-worker-result", "page_count": 1}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *_args):
+        pass
+
+ms2 = ThreadingHTTPServer(("127.0.0.1", 0), ExtractionHandler)
+threading.Thread(target=ms2.serve_forever, daemon=True).start()
+try:
+    with TestClient(app) as api:
+        ready = None
+        for _ in range(100):
+            ready = api.get("/ready")
+            if ready.status_code == 200:
+                break
+            time.sleep(0.1)
+        assert ready is not None and ready.status_code == 200, "MS3 startup/readiness failed"
+
+        pdf = fitz.open()
+        page = pdf.new_page()
+        page.insert_text((72, 72), "stage6 limited identity integration")
+        payload = pdf.tobytes()
+        pdf.close()
+        receipt = api.post(
+            "/documents/",
+            files={"file": ("stage6-limited-runtime.pdf", payload, "application/pdf")},
+        )
+        assert receipt.status_code == 202, (receipt.status_code, receipt.text)
+        document_id = receipt.json()["document_id"]
+
+        async def process_one_document():
+            stop = asyncio.Event()
+            lifecycle = WorkerLifecycle(
+                mongo_factory=MongoDB,
+                http_client_factory=httpx.AsyncClient,
+                worker_factory=ProcessingWorker,
+                ms2_base_url=f"http://127.0.0.1:{ms2.server_port}",
+                ms2_timeout_seconds=3,
+                worker_kwargs={
+                    "max_concurrency": 1,
+                    "poll_initial_seconds": 0.05,
+                    "poll_max_seconds": 0.1,
+                },
+                shutdown_grace_seconds=3,
+            )
+            worker_task = asyncio.create_task(lifecycle.run(stop))
+            client = AsyncIOMotorClient(
+                __import__("os").environ["MONGO_URL"],
+                serverSelectionTimeoutMS=5000,
+            )
+            collection = client.provision_app.processed_pdfs
+            try:
+                deadline = time.monotonic() + 20
+                document = None
+                while time.monotonic() < deadline:
+                    document = await collection.find_one({"_id": __import__("bson").ObjectId(document_id)})
+                    if document and document.get("status") == "completed":
+                        break
+                    await asyncio.sleep(0.1)
+                assert document and document.get("status") == "completed", "real worker did not complete the job"
+                assert document.get("content") == "limited-user-worker-result"
+                assert document.get("page_count") == 1
+                stop.set()
+                await asyncio.wait_for(worker_task, timeout=8)
+            finally:
+                if not worker_task.done():
+                    stop.set()
+                    try:
+                        await asyncio.wait_for(worker_task, timeout=8)
+                    except Exception:
+                        worker_task.cancel()
+                        await asyncio.gather(worker_task, return_exceptions=True)
+                client.close()
+
+        asyncio.run(process_one_document())
+        print("MS3_API_READINESS_UPLOAD_GRIDFS_AND_REAL_WORKER_OK")
+finally:
+    ms2.shutdown()
+    ms2.server_close()
+`;
+      const encodedRuntime = Buffer.from(ms3RuntimeScript, "utf8").toString("base64");
+      const appUri =
+        `mongodb://pdf_ms3_app:${credentials.legacyApplication}@127.0.0.1:${fixturePort}/provision_app?authSource=provision_app`;
+      const runtime = runProcess(
+          "uv",
+          [
+            "run",
+            "python",
+          "-c",
+          `import base64;exec(base64.b64decode("${encodedRuntime}"))`,
+        ],
+        {
+          cwd: fileURLToPath(new URL("../../pdfcrudservice/", import.meta.url)),
+          timeout: 90_000,
+          env: {
+            ...composeEnvironment(),
+            MONGO_URL: appUri,
+            MONGO_DB_DEV: "provision_app",
+          },
+        },
+      );
+      assert.match(runtime.stdout, /MS3_API_READINESS_UPLOAD_GRIDFS_AND_REAL_WORKER_OK/);
+      const testUri =
+        `mongodb://pdf_ms3_test:${credentials.testing}@127.0.0.1:${fixturePort}/pdf_database_test?authSource=pdf_database_test`;
+      const inspectorUri =
+        `mongodb://pdf_ms3_test_inspector:${credentials.inspector}@127.0.0.1:${fixturePort}/pdf_database_test?authSource=pdf_database_test`;
+      const ms3Regression = runProcess(
+        "uv",
+        ["run", "pytest", "--maxfail=0"],
+        {
+          cwd: fileURLToPath(new URL("../../pdfcrudservice/", import.meta.url)),
+          timeout: 480_000,
+          env: {
+            ...composeEnvironment(),
+            MONGO_URL: appUri,
+            MONGO_DB_DEV: "provision_app",
+            MONGO_TEST_URL: testUri,
+            MONGO_TEST_INSPECTOR_URL: inspectorUri,
+          },
+        },
+      );
+      const regressionSummary = ms3Regression.stdout
+        .split(/\r?\n/)
+        .find((line) => /=+\s+.*\bpassed\b.* in /.test(line));
+      assert.ok(regressionSummary, "MS3 pytest run did not report its pass/skip summary");
+      console.log(`MS3 full regression: ${regressionSummary.trim()}`);
+      identityCheck();
+    },
+    async () => cleanupFixtureResources(),
+    );
+  } finally {
+    fixtureOverrides = {};
+  }
+});
+
 test("least-privilege MongoDB roles on isolated MongoDB 8.0", { timeout: 240_000 }, async () => {
   fixturePort = await availableLoopbackPort();
   project = `stage6-mongo-priv-${process.pid}-${randomBytes(6).toString("hex")}`;
   credentials = Object.fromEntries(
-    ["bootstrap", "application", "backup", "restore", "testing"].map((name) => [
+    ["bootstrap", "application", "backup", "restore", "testing", "inspector"].map((name) => [
       name,
       randomBytes(32).toString("base64url"),
     ]),

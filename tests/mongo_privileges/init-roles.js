@@ -3,6 +3,8 @@ const appPassword = process.env.STAGE6_APP_PASSWORD;
 const backupPassword = process.env.STAGE6_BACKUP_PASSWORD;
 const restorePassword = process.env.STAGE6_RESTORE_PASSWORD;
 const testPassword = process.env.STAGE6_TEST_PASSWORD;
+const inspectorPassword = process.env.STAGE6_INSPECTOR_PASSWORD;
+const seedMode = process.env.STAGE6_FIXTURE_SEED_MODE || "matrix";
 
 function appPrivileges(databaseName) {
   return [
@@ -21,6 +23,7 @@ function appPrivileges(databaseName) {
   ];
 }
 
+if (seedMode === "matrix") {
 admin.createRole({
   role: "stage6Application",
   privileges: appPrivileges("pdf_database_dev"),
@@ -82,3 +85,21 @@ admin.createUser({
   pwd: testPassword,
   roles: [{ role: "stage6Testing", db: "admin" }],
 });
+db.getSiblingDB("pdf_database_test").createRole({
+  role: "stage6IndexInspection",
+  privileges: [{
+    resource: { db: "pdf_database_test", collection: "processed_pdfs" },
+    actions: ["listIndexes"],
+  }],
+  roles: [],
+});
+db.getSiblingDB("pdf_database_test").createUser({
+  user: "pdf_ms3_test_inspector",
+  pwd: inspectorPassword,
+  roles: [{ role: "stage6IndexInspection", db: "pdf_database_test" }],
+});
+} else if (seedMode === "bootstrap-only") {
+  print("Stage 6 disposable fixture: bootstrap account only.");
+} else {
+  throw new Error("Unknown Stage 6 fixture seed mode.");
+}
