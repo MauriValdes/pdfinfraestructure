@@ -1,12 +1,13 @@
 services:
   mongo:
-    image: mongo:8.0
+    image: mongo:8.0.38
     restart: "no"
     environment:
       MONGO_INITDB_ROOT_USERNAME: root
       MONGO_INITDB_ROOT_PASSWORD: ${LAB_ROOT_PASSWORD:?set by the test runner}
       LAB_WRITER_PASSWORD: ${LAB_WRITER_PASSWORD:?set by the test runner}
       LAB_OFFLINE_PASSWORD: ${LAB_OFFLINE_PASSWORD:?set by the test runner}
+      LAB_BACKUP_PASSWORD: ${LAB_BACKUP_PASSWORD:-}
     volumes:
       - ./init.js:/docker-entrypoint-initdb.d/10-lab-users.js:ro
       - mongo_data:/data/db
@@ -88,7 +89,9 @@ services:
       com.pdfinfra.mongo-isolation-lab: "true"
 
   offline:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile.backup
     profiles: ["offline"]
     restart: "no"
     environment:
