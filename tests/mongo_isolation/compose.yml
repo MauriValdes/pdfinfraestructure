@@ -1,0 +1,112 @@
+services:
+  mongo:
+    image: mongo:8.0
+    restart: "no"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: root
+      MONGO_INITDB_ROOT_PASSWORD: ${LAB_ROOT_PASSWORD:?set by the test runner}
+      LAB_WRITER_PASSWORD: ${LAB_WRITER_PASSWORD:?set by the test runner}
+      LAB_OFFLINE_PASSWORD: ${LAB_OFFLINE_PASSWORD:?set by the test runner}
+    volumes:
+      - ./init.js:/docker-entrypoint-initdb.d/10-lab-users.js:ro
+      - mongo_data:/data/db
+    networks:
+      - writers
+      - control
+    healthcheck:
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --username
+        - root
+        - --password
+        - ${LAB_ROOT_PASSWORD}
+        - --authenticationDatabase
+        - admin
+        - --eval
+        - "quit(db.adminCommand({ping: 1}).ok === 1 ? 0 : 1)"
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    labels:
+      com.pdfinfra.mongo-isolation-lab: "true"
+
+  writer:
+    build: .
+    restart: unless-stopped
+    environment:
+      MONGO_URI: mongodb://writer:${LAB_WRITER_PASSWORD}@mongo:27017/isolation_lab?authSource=isolation_lab&directConnection=true
+      PYTHONUNBUFFERED: "1"
+    command: ["python", "/lab/probe.py", "serve"]
+    volumes:
+      - ./probe.py:/lab/probe.py:ro
+    networks:
+      - writers
+    labels:
+      com.pdfinfra.mongo-isolation-lab: "true"
+
+  restart_probe:
+    build: .
+    restart: unless-stopped
+    command: ["sleep", "infinity"]
+    networks:
+      - writers
+    labels:
+      com.pdfinfra.mongo-isolation-lab: "true"
+
+  external:
+    build: .
+    restart: "no"
+    environment:
+      MONGO_URI: mongodb://writer:${LAB_WRITER_PASSWORD}@mongo:27017/isolation_lab?authSource=isolation_lab&directConnection=true
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./probe.py:/lab/probe.py:ro
+    networks:
+      - external
+    labels:
+      com.pdfinfra.mongo-isolation-lab: "true"
+
+  controller:
+    build: .
+    profiles: ["controller"]
+    restart: "no"
+    environment:
+      MONGO_URI: mongodb://root:${LAB_ROOT_PASSWORD}@mongo:27017/admin?authSource=admin&directConnection=true
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./probe.py:/lab/probe.py:ro
+    networks:
+      - control
+    labels:
+      com.pdfinfra.mongo-isolation-lab: "true"
+
+  offline:
+    build: .
+    profiles: ["offline"]
+    restart: "no"
+    environment:
+      MONGO_URI: mongodb://offline:${LAB_OFFLINE_PASSWORD}@mongo:27017/isolation_lab?authSource=isolation_lab&directConnection=true
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./probe.py:/lab/probe.py:ro
+    networks:
+      - offline
+    labels:
+      com.pdfinfra.mongo-isolation-lab: "true"
+
+volumes:
+  mongo_data:
+
+networks:
+  writers:
+    driver: bridge
+  control:
+    driver: bridge
+  offline:
+    driver: bridge
+    internal: true
+  external:
+    driver: bridge
+    internal: true
