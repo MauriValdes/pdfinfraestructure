@@ -1,0 +1,957 @@
+"""Fail-closed Docker Compose adapter for effective MongoDB network isolation.
+
+This module only changes Docker networking and restart policies. It never
+restarts MongoDB, drains application work, restores writer access, or grants a
+``safe_to_mutate`` capability.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import math
+import os
+import re
+import secrets
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol, Sequence
+
+
+_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
+_CONTAINER_ID = re.compile(r"^[0-9a-f]{12,64}$", re.IGNORECASE)
+_CONNECTIVITY_ERRORS = {
+    "AutoReconnect",
+    "ConnectionFailure",
+    "NetworkTimeout",
+    "ServerSelectionTimeoutError",
+}
+
+
+class IsolationError(RuntimeError):
+    """Precondition, verification, or state-machine failure."""
+
+
+class DockerCommandError(IsolationError):
+    """Docker returned an unambiguous non-zero command result."""
+
+
+class AmbiguousDockerOperation(IsolationError):
+    """A Docker mutation may have taken effect; no compensating action is safe."""
+
+
+class CommandRunner(Protocol):
+    async def run(
+        self, argv: Sequence[str], *, timeout: float, mutating: bool = False
+    ) -> str: ...
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """Typed adapter evidence matching the 6.9.2 evidence envelope."""
+
+    operation: str
+    verified: bool
+    simulated: bool
+    details: dict
+
+
+@dataclass(frozen=True)
+class IsolationTarget:
+    project: str
+    project_directory: Path
+    compose_file: Path
+    mongo_service: str
+    mongo_volume: str
+    writer_network: str
+    controller_network: str
+    offline_network: str
+    external_network: str
+    writer_services: tuple[str, ...]
+    external_services: tuple[str, ...]
+    controller_service: str
+    offline_service: str
+    probe_command: tuple[str, ...] = ("python", "/lab/probe.py")
+    persistent_probe_services: tuple[str, ...] = ()
+    mongo_auxiliary_volume_mounts: tuple[str, ...] = ()
+    compose_profiles: tuple[str, ...] = ()
+    operation_timeout_seconds: float = 15.0
+
+    def __post_init__(self) -> None:
+        for name in (
+            "project",
+            "mongo_service",
+            "mongo_volume",
+            "writer_network",
+            "controller_network",
+            "offline_network",
+            "external_network",
+            self.controller_service,
+            self.offline_service,
+            *self.writer_services,
+            *self.external_services,
+            *self.persistent_probe_services,
+            *self.compose_profiles,
+        ):
+            if not _IDENTIFIER.fullmatch(name):
+                raise ValueError(f"invalid isolation identifier: {name!r}")
+        if not self.writer_services or not self.external_services:
+            raise ValueError("writer and external service inventories must be explicit")
+        service_groups = (
+            set(self.writer_services),
+            set(self.external_services),
+            {self.controller_service},
+            {self.offline_service},
+            {self.mongo_service},
+        )
+        flattened = [item for group in service_groups for item in group]
+        if len(flattened) != len(set(flattened)):
+            raise ValueError("service inventories must be disjoint")
+        if set(self.persistent_probe_services) != set(self.writer_services):
+            raise ValueError("every writer must have an established-session probe")
+        networks = (
+            self.writer_network,
+            self.controller_network,
+            self.offline_network,
+            self.external_network,
+        )
+        if len(set(networks)) != len(networks):
+            raise ValueError("writer, controller, offline, and external networks must be distinct")
+        if not self.probe_command or any(not part for part in self.probe_command):
+            raise ValueError("probe command must be an explicit non-empty argument vector")
+        if (
+            len(set(self.mongo_auxiliary_volume_mounts))
+            != len(self.mongo_auxiliary_volume_mounts)
+            or any(
+                not path.startswith("/data/")
+                or path == "/data/db"
+                for path in self.mongo_auxiliary_volume_mounts
+            )
+        ):
+            raise ValueError("Mongo auxiliary volume mounts must be unique /data paths other than /data/db")
+        value = self.operation_timeout_seconds
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("operation timeout must be a finite positive number")
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("operation timeout must be a finite positive number")
+        project_directory = Path(self.project_directory).resolve()
+        compose_file = Path(self.compose_file).resolve()
+        if not compose_file.is_file():
+            raise ValueError("Compose file must exist")
+        object.__setattr__(self, "project_directory", project_directory)
+        object.__setattr__(self, "compose_file", compose_file)
+
+
+class DockerCommandRunner:
+    """Bounded subprocess runner; timeout/cancellation never implies rollback."""
+
+    def __init__(self, *, env: dict[str, str] | None = None):
+        self.env = dict(os.environ if env is None else env)
+        self._secrets = tuple(
+            value
+            for key, value in self.env.items()
+            if any(part in key.upper() for part in ("PASSWORD", "SECRET", "TOKEN"))
+            and value
+        )
+
+    async def run(
+        self, argv: Sequence[str], *, timeout: float, mutating: bool = False
+    ) -> str:
+        if not argv or any(not isinstance(part, str) or not part for part in argv):
+            raise ValueError("Docker command must be a non-empty argument vector")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise ValueError("Docker timeout must be a finite positive number")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("Docker timeout must be a finite positive number")
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *argv,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=self.env,
+            )
+        except OSError as error:
+            if mutating:
+                raise AmbiguousDockerOperation(
+                    f"could not establish Docker command outcome ({type(error).__name__})"
+                ) from error
+            raise DockerCommandError(
+                f"could not run Docker command ({type(error).__name__})"
+            ) from error
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
+        except asyncio.TimeoutError as error:
+            await self._stop_process(process)
+            raise AmbiguousDockerOperation(
+                f"Docker command timed out after {timeout:g}s; mutation outcome is unknown"
+            ) from error
+        except asyncio.CancelledError:
+            await self._stop_process(process)
+            # Docker may have committed the request before its CLI was stopped.
+            raise
+        decoded_out = stdout.decode("utf-8", errors="replace")
+        decoded_err = self._redact(stderr.decode("utf-8", errors="replace"))
+        if process.returncode != 0:
+            error_type = AmbiguousDockerOperation if mutating else DockerCommandError
+            qualifier = "may have taken effect" if mutating else "failed"
+            raise error_type(
+                f"Docker command {qualifier} (exit {process.returncode}): "
+                f"{decoded_err[-400:]}"
+            )
+        return decoded_out.strip()
+
+    async def _stop_process(self, process: asyncio.subprocess.Process) -> None:
+        if process.returncode is not None:
+            return
+        process.terminate()
+        try:
+            await asyncio.wait_for(process.wait(), timeout=2.0)
+        except asyncio.TimeoutError:
+            process.kill()
+            await process.wait()
+
+    def _redact(self, value: str) -> str:
+        value = re.sub(
+            r"mongodb(?:\+srv)?://[^\s'\"<>]+", "[MONGODB_URI_REDACTED]", value,
+            flags=re.IGNORECASE,
+        )
+        for secret in self._secrets:
+            value = value.replace(secret, "[SECRET_REDACTED]")
+        return value
+
+
+@dataclass(frozen=True)
+class _Snapshot:
+    containers: dict[str, dict]
+    networks: dict[str, dict]
+    mongo_ips: dict[str, str]
+    volume: dict
+
+
+class MongoNetworkIsolationAdapter:
+    """Inspect and apply a single-project MongoDB network quarantine.
+
+    Start with ``preflight``. Network transitions are one-way: errors never
+    reconnect MongoDB to a writer/controller network. A fresh adapter and a
+    complete preflight are required after an ambiguous command.
+    """
+
+    def __init__(
+        self, target: IsolationTarget, *, runner: CommandRunner | None = None
+    ):
+        self.target = target
+        self.runner = runner or DockerCommandRunner()
+        self._stage: str | None = None
+        self._blocked = False
+        self._mongo_ips: dict[str, str] = {}
+
+    def _compose(self, *args: str) -> list[str]:
+        command = [
+            "docker",
+            "compose",
+            "--project-directory",
+            str(self.target.project_directory),
+            "-p",
+            self.target.project,
+            "-f",
+            str(self.target.compose_file),
+        ]
+        for profile in self.target.compose_profiles:
+            command.extend(("--profile", profile))
+        command.extend(args)
+        return command
+
+    async def _run(self, argv: Sequence[str], *, mutating: bool = False) -> str:
+        return await self.runner.run(
+            argv, timeout=float(self.target.operation_timeout_seconds), mutating=mutating
+        )
+
+    async def _mutate(self, argv: Sequence[str]) -> str:
+        self._ensure_unblocked()
+        try:
+            return await self._run(argv, mutating=True)
+        except BaseException:
+            # No attempted inverse operation: a timed-out Docker CLI may have
+            # changed effective networking before it was cancelled.
+            self._blocked = True
+            raise
+
+    def _ensure_unblocked(self) -> None:
+        if self._blocked:
+            raise IsolationError(
+                "adapter blocked after an ambiguous/failed mutation; require fresh preflight"
+            )
+
+    async def _service_container(self, service: str) -> dict:
+        result = await self._run(self._compose("ps", "--all", "--quiet", service))
+        ids = [line.strip() for line in result.splitlines() if line.strip()]
+        if len(ids) != 1 or not _CONTAINER_ID.fullmatch(ids[0]):
+            raise IsolationError(
+                f"expected exactly one identified container for Compose service {service}"
+            )
+        inspected = json.loads(await self._run(("docker", "inspect", ids[0])))
+        if not isinstance(inspected, list) or len(inspected) != 1:
+            raise IsolationError(f"container inspection was not singular for {service}")
+        container = inspected[0]
+        labels = container.get("Config", {}).get("Labels") or {}
+        if (
+            labels.get("com.docker.compose.project") != self.target.project
+            or labels.get("com.docker.compose.service") != service
+        ):
+            raise IsolationError(f"container ownership mismatch for service {service}")
+        container["_lab_service"] = service
+        return container
+
+    async def _network(self, network: str) -> dict:
+        name = f"{self.target.project}_{network}"
+        inspected = json.loads(
+            await self._run(("docker", "network", "inspect", name))
+        )
+        if not isinstance(inspected, list) or len(inspected) != 1:
+            raise IsolationError(f"network inspection was not singular for {network}")
+        result = inspected[0]
+        labels = result.get("Labels") or {}
+        if result.get("Name") != name or labels.get("com.docker.compose.project") != self.target.project:
+            raise IsolationError(f"network ownership mismatch for {network}")
+        return result
+
+    async def _volume(self) -> dict:
+        name = f"{self.target.project}_{self.target.mongo_volume}"
+        inspected = json.loads(await self._run(("docker", "volume", "inspect", name)))
+        if not isinstance(inspected, list) or len(inspected) != 1:
+            raise IsolationError("MongoDB volume inspection was not singular")
+        volume = inspected[0]
+        labels = volume.get("Labels") or {}
+        if (
+            volume.get("Name") != name
+            or labels.get("com.docker.compose.project") != self.target.project
+            or labels.get("com.docker.compose.volume") != self.target.mongo_volume
+        ):
+            raise IsolationError("MongoDB volume ownership mismatch")
+        return volume
+
+    async def _snapshot(self) -> _Snapshot:
+        service_names = (
+            self.target.mongo_service,
+            *self.target.writer_services,
+            *self.target.external_services,
+            self.target.controller_service,
+            self.target.offline_service,
+        )
+        containers = {}
+        for service in service_names:
+            containers[service] = await self._service_container(service)
+        network_names = (
+            self.target.writer_network,
+            self.target.controller_network,
+            self.target.offline_network,
+            self.target.external_network,
+        )
+        networks = {}
+        for network in network_names:
+            networks[network] = await self._network(network)
+        mongo = containers[self.target.mongo_service]
+        mongo_networks = mongo.get("NetworkSettings", {}).get("Networks") or {}
+        mongo_ips = {}
+        for network_name, network_state in mongo_networks.items():
+            prefix = f"{self.target.project}_"
+            if network_name.startswith(prefix):
+                logical_name = network_name[len(prefix):]
+                address = network_state.get("IPAddress")
+                if address:
+                    mongo_ips[logical_name] = address.split("/", 1)[0]
+        return _Snapshot(containers, networks, mongo_ips, await self._volume())
+
+    def _validate_snapshot(self, snapshot: _Snapshot, stage: str) -> None:
+        if stage not in {"initial", "quarantine", "offline"}:
+            raise ValueError(f"unknown network stage: {stage}")
+        target = self.target
+        mongo_name = target.mongo_service
+        expected_mongo_networks = {
+            "initial": {target.writer_network, target.controller_network},
+            "quarantine": {target.controller_network},
+            "offline": {target.offline_network},
+        }[stage]
+        mongo = snapshot.containers[mongo_name]
+        if mongo.get("State", {}).get("Status") != "running":
+            raise IsolationError("MongoDB target is not running")
+        if mongo.get("HostConfig", {}).get("Privileged") is True:
+            raise IsolationError("privileged MongoDB container is an alternate-route risk")
+        network_mode = mongo.get("HostConfig", {}).get("NetworkMode", "")
+        if network_mode == "host" or network_mode.startswith("container:"):
+            raise IsolationError("MongoDB uses an alternate host/container network mode")
+        if mongo.get("HostConfig", {}).get("Links"):
+            raise IsolationError("MongoDB has legacy links outside the declared allowlist")
+        actual_mongo_networks = set(
+            mongo.get("NetworkSettings", {}).get("Networks") or {}
+        )
+        expected_docker_networks = {
+            f"{target.project}_{name}" for name in expected_mongo_networks
+        }
+        if actual_mongo_networks != expected_docker_networks:
+            raise IsolationError(
+                f"MongoDB network allowlist mismatch at {stage}: "
+                f"expected {sorted(expected_docker_networks)}, got {sorted(actual_mongo_networks)}"
+            )
+        port_bindings = mongo.get("NetworkSettings", {}).get("Ports") or {}
+        if any(bindings for bindings in port_bindings.values()):
+            raise IsolationError("MongoDB has a host-published port")
+
+        expected_network_members = {
+            target.writer_network: {
+                *self._container_ids(snapshot, target.writer_services),
+                mongo["Id"] if stage == "initial" else None,
+            },
+            target.controller_network: {
+                self._container_ids(snapshot, (target.controller_service,))[0],
+                mongo["Id"] if stage in {"initial", "quarantine"} else None,
+            },
+            target.offline_network: {
+                (
+                    self._container_ids(snapshot, (target.offline_service,))[0]
+                    if snapshot.containers[target.offline_service].get("State", {}).get("Status")
+                    == "running"
+                    else None
+                ),
+                mongo["Id"] if stage == "offline" else None,
+            },
+            target.external_network: set(
+                self._container_ids(snapshot, target.external_services)
+            ),
+        }
+        for name, expected in expected_network_members.items():
+            expected.discard(None)
+            network = snapshot.networks[name]
+            attached = set((network.get("Containers") or {}).keys())
+            if attached != expected:
+                raise IsolationError(
+                    f"unexpected or missing member on network {name}: "
+                    f"expected {sorted(expected)}, got {sorted(attached)}"
+                )
+            if name == target.offline_network and network.get("Internal") is not True:
+                raise IsolationError("offline network must be Docker-internal")
+            if name == target.external_network and network.get("Internal") is not True:
+                raise IsolationError("external simulation network must be Docker-internal")
+
+        expected_attachments = {
+            mongo_name: expected_docker_networks,
+            **{
+                service: {f"{target.project}_{target.writer_network}"}
+                for service in target.writer_services
+            },
+            **{
+                service: {f"{target.project}_{target.external_network}"}
+                for service in target.external_services
+            },
+            target.controller_service: {f"{target.project}_{target.controller_network}"},
+            target.offline_service: {f"{target.project}_{target.offline_network}"},
+        }
+        for service, expected in expected_attachments.items():
+            container = snapshot.containers[service]
+            actual = set(container.get("NetworkSettings", {}).get("Networks") or {})
+            if actual != expected:
+                raise IsolationError(
+                    f"service {service} has an unexpected network route: "
+                    f"expected {sorted(expected)}, got {sorted(actual)}"
+                )
+            status = container.get("State", {}).get("Status")
+            if service != target.offline_service and status != "running":
+                raise IsolationError(f"required service {service} is not running")
+            if service == target.offline_service and stage == "offline" and status != "running":
+                raise IsolationError("offline probe service is not running")
+
+        db_mounts = [
+            mount for mount in mongo.get("Mounts", [])
+            if mount.get("Destination") == "/data/db"
+        ]
+        expected_volume_name = f"{target.project}_{target.mongo_volume}"
+        if (
+            len(db_mounts) != 1
+            or db_mounts[0].get("Type") != "volume"
+            or db_mounts[0].get("Name") != expected_volume_name
+        ):
+            raise IsolationError("MongoDB /data/db is not the uniquely identified target volume")
+        auxiliary_mounts = set()
+        for mount in mongo.get("Mounts", []):
+            destination = mount.get("Destination")
+            if destination == "/data/db":
+                continue
+            if destination in target.mongo_auxiliary_volume_mounts:
+                if (
+                    mount.get("Type") != "volume"
+                    or not mount.get("Name")
+                    or mount.get("Name") == expected_volume_name
+                ):
+                    raise IsolationError("MongoDB auxiliary volume mount identity is invalid")
+                auxiliary_mounts.add(destination)
+            elif mount.get("RW") is True:
+                raise IsolationError("MongoDB has an unexpected writable mount")
+        if auxiliary_mounts != set(target.mongo_auxiliary_volume_mounts):
+            raise IsolationError("MongoDB auxiliary volume mount inventory is incomplete")
+        if stage == "offline" and any(
+            snapshot.containers[service].get("HostConfig", {})
+            .get("RestartPolicy", {}).get("Name") != "no"
+            for service in target.writer_services
+        ):
+            raise IsolationError("one or more writer restart policies are still enabled")
+
+    @staticmethod
+    def _container_ids(snapshot: _Snapshot, services: Sequence[str]) -> list[str]:
+        return [snapshot.containers[service]["Id"] for service in services]
+
+    def _stage_evidence(
+        self, snapshot: _Snapshot, *, stage: str, operation: str, details: dict
+    ) -> Evidence:
+        self._validate_snapshot(snapshot, stage)
+        return Evidence(operation, True, False, details)
+
+    async def preflight(self) -> Evidence:
+        self._ensure_unblocked()
+        snapshot = await self._snapshot()
+        self._validate_snapshot(snapshot, "initial")
+        self._mongo_ips = dict(snapshot.mongo_ips)
+        required = {self.target.writer_network, self.target.controller_network}
+        if not required.issubset(self._mongo_ips):
+            raise IsolationError("could not capture MongoDB's initial network IP addresses")
+        self._stage = "initial"
+        return Evidence(
+            "preflight",
+            True,
+            False,
+            {
+                "writer_inventory_complete": True,
+                "writers": {
+                    service: snapshot.containers[service]["Id"]
+                    for service in self.target.writer_services
+                },
+                "external_writers": {
+                    service: snapshot.containers[service]["Id"]
+                    for service in self.target.external_services
+                },
+                "mongo_ips": {
+                    key: self._mongo_ips[key] for key in sorted(required)
+                },
+                "mongo_volume": f"{self.target.project}_{self.target.mongo_volume}",
+            },
+        )
+
+    async def validate_preconditions(self, *, phase) -> Evidence:
+        self._ensure_unblocked()
+        phase_value = getattr(phase, "value", phase)
+        stage_by_phase = {
+            "preflight": "initial",
+            "network_quarantined": "quarantine",
+            "writers_drained": "quarantine",
+            "mongo_recovered": "offline",
+            "reconcile": "offline",
+            "backup": "offline",
+        }
+        if phase_value not in stage_by_phase:
+            raise IsolationError(f"unsupported offline phase: {phase_value!r}")
+        snapshot = await self._snapshot()
+        stage = stage_by_phase[phase_value]
+        self._validate_snapshot(snapshot, stage)
+        if stage == "offline":
+            if not self._mongo_ips or self.target.offline_network not in self._mongo_ips:
+                raise IsolationError("offline network IP evidence is unavailable")
+        return Evidence(
+            "validate_preconditions",
+            True,
+            False,
+            {"preconditions_valid": True, "phase": str(phase_value)},
+        )
+
+    async def control_restarts(self) -> Evidence:
+        self._ensure_unblocked()
+        if self._stage not in {"initial", "quarantine"}:
+            raise IsolationError("restart control requires a preflight or quarantined writer network")
+        snapshot = await self._snapshot()
+        self._validate_snapshot(snapshot, self._stage)
+        policy: dict[str, str] = {}
+        for service in self.target.writer_services:
+            container = snapshot.containers[service]
+            await self._mutate(
+                ("docker", "update", "--restart=no", container["Id"])
+            )
+            verified = await self._inspect_container_id(container["Id"])
+            policy[service] = (
+                verified.get("HostConfig", {}).get("RestartPolicy", {}).get("Name", "")
+            )
+            if policy[service] != "no":
+                self._blocked = True
+                raise IsolationError(f"restart policy for writer {service} was not disabled")
+        return Evidence(
+            "control_restarts",
+            True,
+            False,
+            {"writer_restarts_disabled": True, "effective_policies": policy},
+        )
+
+    async def _inspect_container_id(self, container_id: str) -> dict:
+        result = json.loads(await self._run(("docker", "inspect", container_id)))
+        if not isinstance(result, list) or len(result) != 1:
+            raise IsolationError("container reinspection was not singular")
+        return result[0]
+
+    async def quarantine_network(self) -> Evidence:
+        self._ensure_unblocked()
+        if self._stage != "initial":
+            raise IsolationError("network quarantine requires a successful initial preflight")
+        before = await self._snapshot()
+        self._validate_snapshot(before, "initial")
+        mongo_id = before.containers[self.target.mongo_service]["Id"]
+        await self._mutate(
+            (
+                "docker",
+                "network",
+                "disconnect",
+                "-f",
+                f"{self.target.project}_{self.target.writer_network}",
+                mongo_id,
+            )
+        )
+        after = await self._snapshot()
+        self._validate_snapshot(after, "quarantine")
+        self._mongo_ips[self.target.controller_network] = after.mongo_ips[
+            self.target.controller_network
+        ]
+        probe_labels = await self._run_denial_probes(
+            after,
+            sources=(*self.target.writer_services, *self.target.external_services),
+            hosts=(
+                self._mongo_ips[self.target.writer_network],
+                self._mongo_ips[self.target.controller_network],
+            ),
+            phase="quarantine",
+        )
+        await self._require_probe(
+            self.target.controller_service,
+            "ping",
+            f"controller-allowlisted-{secrets.token_hex(8)}",
+            expected="connected",
+        )
+        controller_ip = self._mongo_ips[self.target.controller_network]
+        await self._require_probe(
+            self.target.controller_service,
+            "ping",
+            f"controller-direct-allowlisted-{secrets.token_hex(8)}",
+            expected="connected",
+            host=controller_ip,
+        )
+        self._stage = "quarantine"
+        return Evidence(
+            "quarantine_network",
+            True,
+            False,
+            {
+                "all_writer_routes_blocked": True,
+                "existing_sessions_blocked": True,
+                "external_writers_enumerated": True,
+                "denied_probes": probe_labels,
+                "controller_allowed_by_hostname_and_ip": True,
+                "effective_mongo_networks": sorted(
+                    after.containers[self.target.mongo_service]["NetworkSettings"]["Networks"]
+                ),
+                "mongo_ips": dict(self._mongo_ips),
+            },
+        )
+
+    async def transition_to_offline(self) -> Evidence:
+        self._ensure_unblocked()
+        if self._stage != "quarantine":
+            raise IsolationError("offline transition requires verified writer quarantine")
+        before = await self._snapshot()
+        self._validate_snapshot(before, "quarantine")
+        for service in self.target.writer_services:
+            if (
+                before.containers[service].get("HostConfig", {})
+                .get("RestartPolicy", {}).get("Name") != "no"
+            ):
+                raise IsolationError("restart policies must be disabled before offline transition")
+        mongo_id = before.containers[self.target.mongo_service]["Id"]
+        await self._mutate(
+            (
+                "docker",
+                "network",
+                "disconnect",
+                "-f",
+                f"{self.target.project}_{self.target.controller_network}",
+                mongo_id,
+            )
+        )
+        await self._mutate(
+            (
+                "docker",
+                "network",
+                "connect",
+                "--alias",
+                self.target.mongo_service,
+                f"{self.target.project}_{self.target.offline_network}",
+                mongo_id,
+            )
+        )
+        await self._mutate(
+            self._compose("up", "-d", "--no-deps", self.target.offline_service)
+        )
+        after = await self._snapshot()
+        self._validate_snapshot(after, "offline")
+        self._mongo_ips[self.target.offline_network] = after.mongo_ips[
+            self.target.offline_network
+        ]
+        self._stage = "offline"
+        return Evidence(
+            "transition_to_offline",
+            True,
+            False,
+            {
+                "effective_mongo_networks": sorted(
+                    after.containers[self.target.mongo_service]["NetworkSettings"]["Networks"]
+                ),
+                "mongo_ips": dict(self._mongo_ips),
+                "offline_network_internal": True,
+                "controller_route_removed": True,
+            },
+        )
+
+    async def probe_offline_allowed(self) -> Evidence:
+        self._ensure_unblocked()
+        if self._stage != "offline":
+            raise IsolationError("offline probe requires the exclusive offline network stage")
+        snapshot = await self._snapshot()
+        self._validate_snapshot(snapshot, "offline")
+        offline_ip = self._mongo_ips.get(self.target.offline_network)
+        if not offline_ip:
+            raise IsolationError("the active offline MongoDB IP was not captured")
+        hostname = await self._require_probe(
+            self.target.offline_service,
+            "ping",
+            f"offline-host-{secrets.token_hex(8)}",
+            expected="connected",
+        )
+        direct = await self._require_probe(
+            self.target.offline_service,
+            "ping",
+            f"offline-ip-{secrets.token_hex(8)}",
+            expected="connected",
+            host=offline_ip,
+        )
+        return Evidence(
+            "probe_offline_allowed",
+            True,
+            False,
+            {
+                "connection_allowed": True,
+                "hostname_probe": hostname,
+                "direct_ip_probe": direct,
+                "mongo_ip": offline_ip,
+            },
+        )
+
+    async def probe_writer_denied(self) -> Evidence:
+        self._ensure_unblocked()
+        if self._stage != "offline":
+            raise IsolationError("final writer-denial probes require offline-only networking")
+        snapshot = await self._snapshot()
+        self._validate_snapshot(snapshot, "offline")
+        hosts = tuple(
+            self._mongo_ips[network]
+            for network in (
+                self.target.writer_network,
+                self.target.controller_network,
+                self.target.offline_network,
+            )
+            if network in self._mongo_ips
+        )
+        sources = (
+            *self.target.writer_services,
+            *self.target.external_services,
+            self.target.controller_service,
+        )
+        probes = await self._run_denial_probes(
+            snapshot, sources=sources, hosts=hosts, phase="offline"
+        )
+        return Evidence(
+            "probe_writer_denied",
+            True,
+            False,
+            {
+                "connection_denied": True,
+                "all_writer_routes_blocked": True,
+                "existing_sessions_blocked": True,
+                "external_writers_enumerated": True,
+                "controller_denied_during_offline": True,
+                "denied_probes": probes,
+                "tested_mongo_ips": list(hosts),
+            },
+        )
+
+    async def _run_denial_probes(
+        self,
+        snapshot: _Snapshot,
+        *,
+        sources: Sequence[str],
+        hosts: Sequence[str],
+        phase: str,
+    ) -> list[dict]:
+        labels: list[dict] = []
+        for source in sources:
+            if source in self.target.persistent_probe_services:
+                label = f"{phase}-{source}-persistent-{secrets.token_hex(8)}"
+                await self._require_probe(
+                    source, "ping", label, expected="connectivity_denied", persistent=True
+                )
+                labels.append({"source": source, "kind": "persistent", "label": label})
+            label = f"{phase}-{source}-hostname-{secrets.token_hex(8)}"
+            await self._require_probe(
+                source, "ping", label, expected="connectivity_denied"
+            )
+            labels.append({"source": source, "kind": "hostname", "label": label})
+            for address in hosts:
+                label = f"{phase}-{source}-ip-{secrets.token_hex(8)}"
+                await self._require_probe(
+                    source,
+                    "ping",
+                    label,
+                    expected="connectivity_denied",
+                    host=address,
+                )
+                labels.append(
+                    {"source": source, "kind": "direct_ip", "label": label, "target_ip": address}
+                )
+        return labels
+
+    async def _require_probe(
+        self,
+        service: str,
+        operation: str,
+        label: str,
+        *,
+        expected: str,
+        host: str | None = None,
+        persistent: bool = False,
+    ) -> dict:
+        if persistent:
+            argv = self._compose(
+                "exec", "-T", service, *self.target.probe_command, "ctl", operation, label
+            )
+        else:
+            args = [
+                *self.target.probe_command,
+                "once",
+                operation,
+                label,
+            ]
+            if host is not None:
+                args.append(host)
+            argv = self._compose("exec", "-T", service, *args)
+        output = await self._run(argv)
+        try:
+            result = json.loads(output)
+        except (json.JSONDecodeError, TypeError) as error:
+            raise IsolationError(f"{service} probe returned invalid JSON") from error
+        if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+            raise IsolationError(f"{service} probe result has no strict boolean status")
+        if expected == "connected":
+            if result.get("ok") is not True or result.get("kind") not in {
+                "connected",
+                "written",
+            }:
+                raise IsolationError(
+                    f"{service} positive probe failed or returned an unexpected result"
+                )
+        elif expected == "connectivity_denied":
+            if (
+                result.get("ok") is not False
+                or result.get("kind") != "connectivity_denied"
+                or result.get("error") not in _CONNECTIVITY_ERRORS
+            ):
+                raise IsolationError(
+                    f"{service} negative probe was not a recognized connectivity denial "
+                    f"(kind={result.get('kind')!r}, error={result.get('error')!r})"
+                )
+        else:
+            raise ValueError(f"unknown expected probe outcome: {expected}")
+        return {"ok": result["ok"], "kind": result["kind"], "error": result.get("error")}
+
+    async def inspect_connections(self) -> Evidence:
+        self._ensure_unblocked()
+        if self._stage != "offline":
+            raise IsolationError("connection census requires offline-only networking")
+        snapshot = await self._snapshot()
+        self._validate_snapshot(snapshot, "offline")
+        result = json.loads(
+            await self._run(
+                self._compose(
+                    "exec",
+                    "-T",
+                    self.target.offline_service,
+                    *self.target.probe_command,
+                    "once",
+                    "census",
+                    f"census-{secrets.token_hex(8)}",
+                )
+            )
+        )
+        if (
+            not isinstance(result, dict)
+            or result.get("ok") is not True
+            or result.get("kind") != "census"
+            or result.get("scope") != "active_operations_only"
+            or not isinstance(result.get("clients"), list)
+            or any(not isinstance(value, str) for value in result["clients"])
+        ):
+            raise IsolationError("MongoDB connection census returned invalid evidence")
+        offline_container_ip = self._service_ip(
+            snapshot, self.target.offline_service, self.target.offline_network
+        )
+        allowed = {offline_container_ip, "127.0.0.1", "::1"}
+        client_ips = self._validate_census_clients(result["clients"], allowed)
+        return Evidence(
+            "inspect_connections",
+            True,
+            False,
+            {
+                "unexpected_connections": False,
+                "census_scope": "active_operations_only",
+                "client_addresses": client_ips,
+                "allowed_client_addresses": sorted(allowed),
+            },
+        )
+
+    @classmethod
+    def _validate_census_clients(
+        cls, clients: Sequence[str], allowed: set[str]
+    ) -> list[str]:
+        """Normalize the census and reject every client outside the allowlist."""
+        client_ips = sorted({cls._client_ip(value) for value in clients})
+        unexpected = sorted(set(client_ips) - allowed)
+        if unexpected:
+            raise IsolationError(
+                "MongoDB connection census found non-allowlisted client IPs; "
+                f"observed={client_ips}, allowed={sorted(allowed)}, "
+                f"unexpected={unexpected}"
+            )
+        return client_ips
+
+    @staticmethod
+    def _client_ip(value: str) -> str:
+        candidate = value.strip()
+        if candidate.startswith("[") and "]" in candidate:
+            candidate = candidate[1:candidate.index("]")]
+        elif candidate.count(":") == 1:
+            candidate = candidate.rsplit(":", 1)[0]
+        try:
+            return str(ipaddress.ip_address(candidate))
+        except ValueError as error:
+            raise IsolationError("connection census contained an invalid client address") from error
+
+    @staticmethod
+    def _service_ip(snapshot: _Snapshot, service: str, network: str) -> str:
+        state = snapshot.containers[service].get("NetworkSettings", {}).get("Networks", {})
+        address = state.get(next(
+            (name for name in state if name.endswith(f"_{network}")), ""
+        ), {}).get("IPAddress")
+        if not address:
+            raise IsolationError(f"service {service} has no IP on {network}")
+        return address.split("/", 1)[0]

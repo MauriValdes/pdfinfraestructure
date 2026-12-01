@@ -7,5 +7,8 @@ lab.createUser({
 lab.createUser({
   user: "offline",
   pwd: process.env.LAB_OFFLINE_PASSWORD,
-  roles: [{ role: "readWrite", db: "isolation_lab" }],
+  roles: [
+    { role: "readWrite", db: "isolation_lab" },
+    { role: "clusterMonitor", db: "admin" },
+  ],
 });

@@ -49,7 +49,12 @@ services:
   restart_probe:
     build: .
     restart: unless-stopped
-    command: ["sleep", "infinity"]
+    environment:
+      MONGO_URI: mongodb://writer:${LAB_WRITER_PASSWORD}@mongo:27017/isolation_lab?authSource=isolation_lab&directConnection=true
+      PYTHONUNBUFFERED: "1"
+    command: ["python", "/lab/probe.py", "serve"]
+    volumes:
+      - ./probe.py:/lab/probe.py:ro
     networks:
       - writers
     labels:

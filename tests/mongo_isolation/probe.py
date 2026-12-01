@@ -46,6 +46,20 @@ def attempt(operation: str, label: str, host: str | None = None) -> dict:
         if operation == "ping":
             probe_client.admin.command("ping")
             return {"ok": True, "kind": "connected"}
+        if operation == "census":
+            current = probe_client.admin.command({"currentOp": 1, "$all": True})
+            clients = sorted({
+                entry["client"]
+                for entry in current.get("inprog", [])
+                if entry.get("active") is True
+                if isinstance(entry.get("client"), str)
+            })
+            return {
+                "ok": True,
+                "kind": "census",
+                "scope": "active_operations_only",
+                "clients": clients,
+            }
         if operation == "verify-present":
             count = probe_database.probe_writes.count_documents({"label": label})
             return {
@@ -67,7 +81,15 @@ def attempt(operation: str, label: str, host: str | None = None) -> dict:
         errors.NetworkTimeout,
         errors.ServerSelectionTimeoutError,
     ) as error:
-        return {"ok": False, "kind": "connectivity_denied", "error": type(error).__name__}
+        if isinstance(error, errors.ServerSelectionTimeoutError):
+            classification = "ServerSelectionTimeoutError"
+        elif isinstance(error, errors.NetworkTimeout):
+            classification = "NetworkTimeout"
+        else:
+            # Normalize PyMongo internals such as _OperationCancelled to the
+            # stable public connectivity category used by the adapter.
+            classification = "ConnectionFailure"
+        return {"ok": False, "kind": "connectivity_denied", "error": classification}
     except errors.PyMongoError as error:
         detail = str(error).replace(os.environ["MONGO_URI"], "[URI REDACTED]")[:240]
         return {

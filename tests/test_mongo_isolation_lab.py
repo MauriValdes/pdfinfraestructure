@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import secrets
@@ -11,6 +12,12 @@ import time
 from pathlib import Path
 
 import pytest
+
+from scripts.mongo_network_isolation import (
+    DockerCommandRunner,
+    IsolationTarget,
+    MongoNetworkIsolationAdapter,
+)
 
 LAB = Path(__file__).parent / "mongo_isolation"
 COMPOSE = LAB / "compose.yml"
@@ -153,6 +160,32 @@ def _mongo_network_ip(mongo: dict, project: str, network: str) -> str:
     return address
 
 
+def _lab_adapter(project: str, env: dict[str, str]) -> MongoNetworkIsolationAdapter:
+    target = IsolationTarget(
+        project=project,
+        project_directory=LAB,
+        compose_file=COMPOSE,
+        mongo_service="mongo",
+        mongo_volume="mongo_data",
+        writer_network="writers",
+        controller_network="control",
+        offline_network="offline",
+        external_network="external",
+        writer_services=("writer", "restart_probe"),
+        external_services=("external",),
+        controller_service="controller",
+        offline_service="offline",
+        probe_command=("python", "/lab/probe.py"),
+        persistent_probe_services=("writer", "restart_probe"),
+        mongo_auxiliary_volume_mounts=("/data/configdb",),
+        compose_profiles=("controller", "offline"),
+        operation_timeout_seconds=15,
+    )
+    return MongoNetworkIsolationAdapter(
+        target, runner=DockerCommandRunner(env=env)
+    )
+
+
 @pytest.mark.mongo_isolation
 def test_effective_mongo_writer_quarantine():
     if os.environ.get("PDF_MONGO_ISOLATION_LAB") != "1":
@@ -221,17 +254,20 @@ def test_effective_mongo_writer_quarantine():
         assert control_write["ok"] is True and control_write["kind"] == "written"
         assert control_write["inserted_id"]
 
-        restart_probe_id = docker.inspect("restart_probe")["Id"]
-        subprocess.run(
-            ["docker", "update", "--restart=no", restart_probe_id],
-            env=env, text=True, encoding="utf-8", errors="replace",
-            capture_output=True, timeout=10, check=True,
-        )
-        assert docker.inspect("restart_probe")["HostConfig"]["RestartPolicy"]["Name"] == "no"
-        docker.network_disconnect("writers", "mongo")
+        adapter = _lab_adapter(project, env)
+        preflight = asyncio.run(adapter.preflight())
+        assert preflight.operation == "preflight" and preflight.verified is True
+        assert preflight.details["mongo_ips"]["writers"] == previous_writer_ip
+        assert preflight.details["mongo_ips"]["control"] == previous_control_ip
+        quarantine = asyncio.run(adapter.quarantine_network())
+        assert quarantine.details["all_writer_routes_blocked"] is True
+        assert quarantine.details["existing_sessions_blocked"] is True
+        assert quarantine.details["external_writers_enumerated"] is True
+        assert asyncio.run(adapter.control_restarts()).details["writer_restarts_disabled"] is True
         quarantined_mongo = docker.inspect("mongo")
         assert _check_networks(docker, "mongo") == {f"{project}_control"}
         assert _mongo_network_ip(quarantined_mongo, project, "control") == previous_control_ip
+        assert docker.inspect("restart_probe")["HostConfig"]["RestartPolicy"]["Name"] == "no"
 
         # Existing pooled session, fresh hostname clients, and direct-IP paths.
         persistent_label = f"denied-writer-persistent-quarantine-{token}"
@@ -261,19 +297,9 @@ def test_effective_mongo_writer_quarantine():
         for label in positive_writes - {f"positive-offline-{token}"}:
             _assert_write_state(docker, "controller", label, present=True)
 
-        subprocess.run(
-            ["docker", "kill", docker.inspect("restart_probe")["Id"]],
-            env=env, text=True, encoding="utf-8", errors="replace",
-            capture_output=True, timeout=10, check=True,
-        )
-        assert docker.inspect("restart_probe")["State"]["Status"] == "exited"
-        time.sleep(2)
-        assert docker.inspect("restart_probe")["State"]["Status"] == "exited"
-        assert docker.inspect("restart_probe")["HostConfig"]["RestartPolicy"]["Name"] == "no"
-
-        docker.network_disconnect("control", "mongo")
-        docker.network_connect("offline", "mongo")
-        docker.run("--profile", "offline", "up", "-d", "--wait", "offline", timeout=120)
+        transition = asyncio.run(adapter.transition_to_offline())
+        assert transition.details["offline_network_internal"] is True
+        assert transition.details["controller_route_removed"] is True
         assert _check_networks(docker, "mongo") == {f"{project}_offline"}
         assert _check_networks(docker, "offline") == {f"{project}_offline"}
         offline_mongo = docker.inspect("mongo")
@@ -322,6 +348,23 @@ def test_effective_mongo_writer_quarantine():
         _assert_write_state(docker, "offline", writer_positive, present=True)
         _assert_write_state(docker, "offline", f"positive-controller-before-{token}", present=True)
         _assert_write_state(docker, "offline", f"positive-offline-{token}", present=True)
+        allowed_evidence = asyncio.run(adapter.probe_offline_allowed())
+        assert allowed_evidence.details["connection_allowed"] is True
+        denied_evidence = asyncio.run(adapter.probe_writer_denied())
+        assert denied_evidence.details["connection_denied"] is True
+        assert denied_evidence.details["controller_denied_during_offline"] is True
+
+        # Simulate a restart-policy test after isolation probes are complete;
+        # Docker removes stopped containers from network membership.
+        subprocess.run(
+            ["docker", "kill", docker.inspect("restart_probe")["Id"]],
+            env=env, text=True, encoding="utf-8", errors="replace",
+            capture_output=True, timeout=10, check=True,
+        )
+        assert docker.inspect("restart_probe")["State"]["Status"] == "exited"
+        time.sleep(2)
+        assert docker.inspect("restart_probe")["State"]["Status"] == "exited"
+        assert docker.inspect("restart_probe")["HostConfig"]["RestartPolicy"]["Name"] == "no"
 
         mongo = docker.inspect("mongo")
         assert mongo["NetworkSettings"]["Ports"]["27017/tcp"] is None
