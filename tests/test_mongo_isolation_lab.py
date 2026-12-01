@@ -8,6 +8,8 @@ import os
 import secrets
 import shutil
 import subprocess
+import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -111,6 +113,17 @@ def _assert_no_name_collision(project: str) -> None:
 
 def _check_networks(docker: Docker, service: str) -> set[str]:
     return set(docker.inspect(service)["NetworkSettings"]["Networks"])
+
+
+def _network_members(docker: Docker, network: str) -> set[str]:
+    output = subprocess.run(
+        ["docker", "network", "inspect", "--format", "{{json .Containers}}",
+         f"{docker.project}_{network}"],
+        env=docker.env, text=True, encoding="utf-8", errors="replace",
+        capture_output=True, timeout=10, check=True,
+    ).stdout.strip()
+    members = json.loads(output) if output else None
+    return set(members or {})
 
 
 def _assert_connectivity_denied(response: dict, source: str, label: str) -> None:
@@ -255,121 +268,81 @@ def test_effective_mongo_writer_quarantine():
         assert control_write["inserted_id"]
 
         adapter = _lab_adapter(project, env)
-        preflight = asyncio.run(adapter.preflight())
-        assert preflight.operation == "preflight" and preflight.verified is True
-        assert preflight.details["mongo_ips"]["writers"] == previous_writer_ip
-        assert preflight.details["mongo_ips"]["control"] == previous_control_ip
-        quarantine = asyncio.run(adapter.quarantine_network())
-        assert quarantine.details["all_writer_routes_blocked"] is True
-        assert quarantine.details["existing_sessions_blocked"] is True
-        assert quarantine.details["external_writers_enumerated"] is True
-        assert asyncio.run(adapter.control_restarts()).details["writer_restarts_disabled"] is True
-        quarantined_mongo = docker.inspect("mongo")
-        assert _check_networks(docker, "mongo") == {f"{project}_control"}
-        assert _mongo_network_ip(quarantined_mongo, project, "control") == previous_control_ip
-        assert docker.inspect("restart_probe")["HostConfig"]["RestartPolicy"]["Name"] == "no"
-
-        # Existing pooled session, fresh hostname clients, and direct-IP paths.
-        persistent_label = f"denied-writer-persistent-quarantine-{token}"
-        denied_writes.append(persistent_label)
-        _assert_connectivity_denied(
-            writer.probe("write", persistent_label), "persistent writer", persistent_label
+        mongo_id_before = docker.inspect("mongo")["Id"]
+        crud_root = Path(__file__).resolve().parents[2] / "pdfcrudservice"
+        sys.path.insert(0, str(crud_root))
+        from src.maintenance.docker_offline_adapter import DockerOfflineAdapter
+        from src.maintenance.offline_maintenance import (
+            OfflineMaintenance,
+            OfflineSettings,
+            Phase,
+            ProtocolError,
+            read_journal,
         )
-        quarantine_targets = (
-            ("writer", previous_writer_ip),
-            ("writer", previous_control_ip),
-            ("external", previous_writer_ip),
-            ("external", previous_control_ip),
-        )
-        for service in ("writer", "external"):
-            label = f"denied-{service}-hostname-quarantine-{token}"
-            denied_writes.append(label)
-            _assert_connection_denied(docker, service, label)
-        for service, address in quarantine_targets:
-            label = f"denied-{service}-ip-{address.replace('.', '-')}-quarantine-{token}"
-            denied_writes.append(label)
-            _assert_connection_denied(docker, service, label, host=address)
-        assert json.loads(
-            docker.exec("controller", "python", "/lab/probe.py", "once", "ping")
-        )["ok"] is True
-        for label in denied_writes:
-            _assert_write_state(docker, "controller", label, present=False)
-        for label in positive_writes - {f"positive-offline-{token}"}:
-            _assert_write_state(docker, "controller", label, present=True)
 
-        transition = asyncio.run(adapter.transition_to_offline())
-        assert transition.details["offline_network_internal"] is True
-        assert transition.details["controller_route_removed"] is True
-        assert _check_networks(docker, "mongo") == {f"{project}_offline"}
-        assert _check_networks(docker, "offline") == {f"{project}_offline"}
-        offline_mongo = docker.inspect("mongo")
-        offline_ip = _mongo_network_ip(offline_mongo, project, "offline")
-        assert _check_networks(docker, "writer") == {f"{project}_writers"}
-
-        # Keep the persistent writer service alive and probe it again in this phase.
-        offline_persistent_label = f"denied-writer-persistent-offline-{token}"
-        denied_writes.append(offline_persistent_label)
-        _assert_connectivity_denied(
-            writer.probe("write", offline_persistent_label), "persistent writer", offline_persistent_label
-        )
-        offline_targets = (
-            ("writer", offline_ip),
-            ("writer", previous_writer_ip),
-            ("writer", previous_control_ip),
-            ("external", offline_ip),
-            ("external", previous_writer_ip),
-            ("external", previous_control_ip),
-        )
-        for service in ("writer", "external"):
-            label = f"denied-{service}-hostname-offline-{token}"
-            denied_writes.append(label)
-            _assert_connection_denied(docker, service, label)
-        for service, address in offline_targets:
-            label = f"denied-{service}-ip-{address.replace('.', '-')}-offline-{token}"
-            denied_writes.append(label)
-            _assert_connection_denied(docker, service, label, host=address)
-
-        offline_write = json.loads(
-            docker.exec(
-                "offline", "python", "/lab/probe.py", "once", "write",
-                f"positive-offline-{token}",
+        with tempfile.TemporaryDirectory(prefix="pdfinfra-offline-window-") as state_dir:
+            state = Path(state_dir)
+            controller = OfflineMaintenance(
+                DockerOfflineAdapter(adapter),
+                journal_path=state / "journal.jsonl",
+                lock_path=state / "operator.lock",
+                settings=OfflineSettings(
+                    operation_timeout_seconds=180,
+                    total_timeout_seconds=900,
+                ),
             )
-        )
-        assert offline_write["ok"] is True, (
-            f"offline allowlist probe must succeed: {offline_write.get('error')}: "
-            f"{offline_write.get('detail')}"
-        )
-        assert offline_write["kind"] == "written" and offline_write["inserted_id"]
-        _assert_connection_denied(
-            docker, "controller", f"denied-controller-ping-offline-{token}", operation="ping"
-        )
-        for label in denied_writes:
-            _assert_write_state(docker, "offline", label, present=False)
-        _assert_write_state(docker, "offline", writer_positive, present=True)
-        _assert_write_state(docker, "offline", f"positive-controller-before-{token}", present=True)
-        _assert_write_state(docker, "offline", f"positive-offline-{token}", present=True)
-        allowed_evidence = asyncio.run(adapter.probe_offline_allowed())
-        assert allowed_evidence.details["connection_allowed"] is True
-        denied_evidence = asyncio.run(adapter.probe_writer_denied())
-        assert denied_evidence.details["connection_denied"] is True
-        assert denied_evidence.details["controller_denied_during_offline"] is True
+            result = asyncio.run(controller.run())
+            if result.window is None:
+                events = [
+                    (entry.get("phase"), entry.get("event"), entry.get("operation"),
+                     entry.get("error_type"))
+                    for entry in read_journal(state / "journal.jsonl")
+                ]
+                pytest.fail(
+                    f"offline controller failed: {result.reason}; adapter_stage="
+                    f"{adapter._stage!r}; adapter_blocked={adapter._blocked}; "
+                    f"journal_tail={events[-8:]!r}"
+                )
+            assert result.phase is Phase.RECONCILE
+            assert result.safe_to_mutate is False
+            assert result.window is not None
+            assert result.reason == "exclusive offline window active"
+            try:
+                mongo = docker.inspect("mongo")
+                assert mongo["Id"] == mongo_id_before
+                assert mongo["State"]["Status"] == "running"
+                assert set(mongo["NetworkSettings"]["Networks"]) == {f"{project}_offline"}
+                assert _mongo_network_ip(mongo, project, "offline") == (
+                    adapter._mongo_ips["offline"]
+                )
+                db_mount = [
+                    mount for mount in mongo["Mounts"]
+                    if mount["Destination"] == "/data/db"
+                ]
+                assert len(db_mount) == 1
+                assert db_mount[0]["Name"] == f"{project}_mongo_data"
+                assert docker.inspect("writer")["State"]["Status"] == "exited"
+                assert docker.inspect("restart_probe")["State"]["Status"] == "exited"
+                assert docker.inspect("writer")["HostConfig"]["RestartPolicy"]["Name"] == "no"
+                assert docker.inspect("restart_probe")["HostConfig"]["RestartPolicy"]["Name"] == "no"
+                assert not {
+                    docker.inspect("writer")["Id"],
+                    docker.inspect("restart_probe")["Id"],
+                }.intersection(_network_members(docker, "writers"))
 
-        # Simulate a restart-policy test after isolation probes are complete;
-        # Docker removes stopped containers from network membership.
-        subprocess.run(
-            ["docker", "kill", docker.inspect("restart_probe")["Id"]],
-            env=env, text=True, encoding="utf-8", errors="replace",
-            capture_output=True, timeout=10, check=True,
-        )
-        assert docker.inspect("restart_probe")["State"]["Status"] == "exited"
-        time.sleep(2)
-        assert docker.inspect("restart_probe")["State"]["Status"] == "exited"
-        assert docker.inspect("restart_probe")["HostConfig"]["RestartPolicy"]["Name"] == "no"
-
-        mongo = docker.inspect("mongo")
-        assert mongo["NetworkSettings"]["Ports"]["27017/tcp"] is None
-        assert set(mongo["NetworkSettings"]["Networks"]) == {f"{project}_offline"}
-        assert mongo["HostConfig"]["RestartPolicy"]["Name"] == "no"
+                records = read_journal(state / "journal.jsonl")
+                assert any(
+                    record.get("event") == "operation_completed"
+                    and record.get("operation") == "inspect_connections"
+                    for record in records
+                )
+                assert records[-1]["event"] == "offline_window_opened"
+                asyncio.run(result.window.assert_active())
+            finally:
+                asyncio.run(result.window.close())
+            with pytest.raises(ProtocolError, match="revoked"):
+                asyncio.run(result.window.assert_active())
+            assert read_journal(state / "journal.jsonl")[-1]["event"] == "offline_window_closed"
     finally:
         if owns_project:
             before = _project_resources(project)

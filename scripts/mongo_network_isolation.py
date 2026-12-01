@@ -14,6 +14,7 @@ import math
 import os
 import re
 import secrets
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, Sequence
@@ -245,6 +246,10 @@ class MongoNetworkIsolationAdapter:
         self._stage: str | None = None
         self._blocked = False
         self._mongo_ips: dict[str, str] = {}
+        self._resource_ids: dict[str, str] = {}
+        self._network_ids: dict[str, str] = {}
+        self._volume_identity: tuple | None = None
+        self._window_identity: tuple | None = None
 
     def _compose(self, *args: str) -> list[str]:
         command = [
@@ -400,7 +405,12 @@ class MongoNetworkIsolationAdapter:
 
         expected_network_members = {
             target.writer_network: {
-                *self._container_ids(snapshot, target.writer_services),
+                *(
+                    snapshot.containers[service]["Id"]
+                    for service in target.writer_services
+                    if snapshot.containers[service].get("State", {}).get("Status")
+                    == "running"
+                ),
                 mongo["Id"] if stage == "initial" else None,
             },
             target.controller_network: {
@@ -437,6 +447,8 @@ class MongoNetworkIsolationAdapter:
         expected_attachments = {
             mongo_name: expected_docker_networks,
             **{
+                # Inspect preserves configured network attachments after stop;
+                # active endpoint membership is validated separately above.
                 service: {f"{target.project}_{target.writer_network}"}
                 for service in target.writer_services
             },
@@ -456,7 +468,12 @@ class MongoNetworkIsolationAdapter:
                     f"expected {sorted(expected)}, got {sorted(actual)}"
                 )
             status = container.get("State", {}).get("Status")
-            if service != target.offline_service and status != "running":
+            if service in target.writer_services and stage in {"quarantine", "offline"}:
+                if status not in {"running", "exited"}:
+                    raise IsolationError(f"writer {service} has ambiguous state {status!r}")
+                if status != "running" and container.get("State", {}).get("Running") is True:
+                    raise IsolationError(f"writer {service} state is inconsistent")
+            elif service != target.offline_service and status != "running":
                 raise IsolationError(f"required service {service} is not running")
             if service == target.offline_service and stage == "offline" and status != "running":
                 raise IsolationError("offline probe service is not running")
@@ -511,6 +528,14 @@ class MongoNetworkIsolationAdapter:
         snapshot = await self._snapshot()
         self._validate_snapshot(snapshot, "initial")
         self._mongo_ips = dict(snapshot.mongo_ips)
+        self._resource_ids = {
+            service: container["Id"]
+            for service, container in snapshot.containers.items()
+        }
+        self._network_ids = {
+            name: network["Id"] for name, network in snapshot.networks.items()
+        }
+        self._volume_identity = self._volume_fingerprint(snapshot.volume)
         required = {self.target.writer_network, self.target.controller_network}
         if not required.issubset(self._mongo_ips):
             raise IsolationError("could not capture MongoDB's initial network IP addresses")
@@ -540,21 +565,43 @@ class MongoNetworkIsolationAdapter:
         self._ensure_unblocked()
         phase_value = getattr(phase, "value", phase)
         stage_by_phase = {
-            "preflight": "initial",
-            "network_quarantined": "quarantine",
-            "writers_drained": "quarantine",
-            "mongo_recovered": "offline",
-            "reconcile": "offline",
-            "backup": "offline",
+            "preflight": ("initial",),
+            # Controller validation runs immediately before each operation;
+            # these phases therefore admit their verified pre- and post-states.
+            "network_quarantined": ("initial", "quarantine"),
+            "writers_drained": ("quarantine", "offline"),
+            "mongo_recovered": ("offline",),
+            "reconcile": ("offline",),
+            "backup": ("offline",),
         }
-        if phase_value not in stage_by_phase:
+        stages = stage_by_phase.get(phase_value)
+        if stages is None:
             raise IsolationError(f"unsupported offline phase: {phase_value!r}")
         snapshot = await self._snapshot()
-        stage = stage_by_phase[phase_value]
-        self._validate_snapshot(snapshot, stage)
-        if stage == "offline":
-            if not self._mongo_ips or self.target.offline_network not in self._mongo_ips:
-                raise IsolationError("offline network IP evidence is unavailable")
+        failures = []
+        validated_stage = None
+        for stage in stages:
+            try:
+                self._validate_snapshot(snapshot, stage)
+                if stage == "offline" and (
+                    not self._mongo_ips
+                    or self.target.offline_network not in self._mongo_ips
+                ):
+                    raise IsolationError("offline network IP evidence is unavailable")
+                validated_stage = stage
+                break
+            except IsolationError as error:
+                failures.append(error)
+        if validated_stage is None:
+            raise IsolationError(
+                f"preconditions do not match phase {phase_value!r}"
+            ) from failures[-1]
+        if (
+            validated_stage == "offline"
+            and self._window_identity is not None
+            and self._window_fingerprint(snapshot) != self._window_identity
+        ):
+            raise IsolationError("offline topology changed after MongoDB recovery")
         return Evidence(
             "validate_preconditions",
             True,
@@ -714,6 +761,232 @@ class MongoNetworkIsolationAdapter:
             },
         )
 
+    async def drain_writers(self) -> Evidence:
+        """Stop only the inventoried writer containers; policies remain disabled."""
+        self._ensure_unblocked()
+        if self._stage != "quarantine":
+            raise IsolationError("writer drain requires verified network quarantine")
+        before = await self._snapshot()
+        self._validate_snapshot(before, "quarantine")
+        for service in self.target.writer_services:
+            container = before.containers[service]
+            if container.get("State", {}).get("Status") == "running":
+                await self._mutate(("docker", "stop", "--time", "10", container["Id"]))
+        after = await self._snapshot()
+        self._validate_snapshot(after, "quarantine")
+        if any(after.containers[s].get("State", {}).get("Status") != "exited"
+               for s in self.target.writer_services):
+            raise IsolationError("not all inventoried writers drained")
+        if any(after.containers[s].get("HostConfig", {}).get("RestartPolicy", {}).get("Name") != "no"
+               for s in self.target.writer_services):
+            raise IsolationError("writer restart policy changed during drain")
+        # Only after every inventoried writer is stopped do we remove the
+        # controller route and attach Mongo to the dedicated offline network.
+        await self.transition_to_offline()
+        return Evidence("drain_writers", True, False, {
+            "writers_drained": True,
+            "stopped_writer_ids": {s: after.containers[s]["Id"] for s in self.target.writer_services},
+        })
+
+    async def recover_mongo(self) -> Evidence:
+        """Restart the identified Mongo container on its offline-only network."""
+        self._ensure_unblocked()
+        if self._stage == "quarantine":
+            # Supports direct adapter use while preserving the controller's
+            # required drain-before-offline sequencing.
+            raise IsolationError("Mongo recovery requires completed writer drain")
+        if self._stage != "offline":
+            raise IsolationError("Mongo recovery requires offline-only networking")
+        before = await self._snapshot()
+        self._validate_snapshot(before, "offline")
+        if any(
+            before.containers[service].get("State", {}).get("Status") != "exited"
+            or before.containers[service].get("HostConfig", {})
+            .get("RestartPolicy", {}).get("Name") != "no"
+            for service in self.target.writer_services
+        ):
+            raise IsolationError(
+                "MongoDB recovery requires every writer stopped with restart disabled"
+            )
+        mongo_id = before.containers[self.target.mongo_service]["Id"]
+        volume_name = f"{self.target.project}_{self.target.mongo_volume}"
+        if before.volume.get("Name") != volume_name:
+            raise IsolationError("Mongo recovery volume identity changed")
+        await self._mutate(("docker", "stop", "--time", "10", mongo_id))
+        stopped = await self._inspect_container_id(mongo_id)
+        if stopped.get("State", {}).get("Status") != "exited":
+            raise IsolationError("MongoDB did not stop cleanly")
+        await self._mutate(("docker", "start", mongo_id))
+        after = await self._snapshot()
+        self._validate_snapshot(after, "offline")
+        if after.containers[self.target.mongo_service]["Id"] != mongo_id:
+            raise IsolationError("MongoDB container identity changed during recovery")
+        mounts = [m for m in after.containers[self.target.mongo_service].get("Mounts", [])
+                  if m.get("Destination") == "/data/db"]
+        if len(mounts) != 1 or mounts[0].get("Name") != volume_name or after.volume.get("Name") != volume_name:
+            raise IsolationError("MongoDB recovery did not preserve the identified volume")
+        if any(after.containers[s].get("State", {}).get("Status") != "exited"
+               for s in self.target.writer_services):
+            raise IsolationError("writer appeared during MongoDB recovery")
+        ready = False
+        deadline = time.monotonic() + self.target.operation_timeout_seconds
+        while time.monotonic() < deadline:
+            current = await self._snapshot()
+            self._validate_snapshot(current, "offline")
+            if current.containers[self.target.mongo_service]["Id"] != mongo_id:
+                raise IsolationError("MongoDB identity changed while recovering journal")
+            try:
+                await self._require_probe(
+                    self.target.offline_service, "ping",
+                    f"recovery-ready-{secrets.token_hex(8)}", expected="connected",
+                )
+                ready = True
+                after = current
+                break
+            except IsolationError:
+                await asyncio.sleep(min(0.25, max(0, deadline - time.monotonic())))
+        if not ready:
+            raise IsolationError("MongoDB did not complete startup recovery before deadline")
+        # Docker may reassign the endpoint IP on restart. From this point on the
+        # post-recovery address, not the pre-restart observation, is the pin.
+        self._mongo_ips.update(after.mongo_ips)
+        self._window_identity = self._window_fingerprint(after)
+        return Evidence("recover_mongo", True, False, {
+            "journal_recovered": True, "same_volume": True, "writers_absent": True,
+            "mongo_container_id": mongo_id, "mongo_volume": volume_name,
+            "offline_network_only": True,
+            "mongo_ip_after_restart": self._mongo_ips[self.target.offline_network],
+        })
+
+    async def validate_window(
+        self, *, operation: str, candidate_id: str | None = None
+    ) -> Evidence:
+        """Revalidate the live offline topology before authorizing each action."""
+        self._ensure_unblocked()
+        allowed_operations = {
+            "open", "assert_active", "acquire_upload_ownership", "finalize_upload",
+            "delete_partial", "delete_completed_original",
+            "confirm_original_cleanup",
+        }
+        if operation not in allowed_operations:
+            raise IsolationError("offline window operation is not allowlisted")
+        if operation != "open" and (
+            not isinstance(candidate_id, str) or not candidate_id
+        ) and operation not in {"assert_active"}:
+            raise IsolationError("offline window candidate identity is missing")
+        if self._stage != "offline" or self._window_identity is None:
+            raise IsolationError("offline recovery has not established a window baseline")
+        snapshot = await self._snapshot()
+        self._validate_snapshot(snapshot, "offline")
+        if self._window_fingerprint(snapshot) != self._window_identity:
+            raise IsolationError("offline resource identity or topology changed")
+        if self._mongo_ips.get(self.target.offline_network) != snapshot.mongo_ips.get(
+            self.target.offline_network
+        ):
+            raise IsolationError("MongoDB offline IP changed after recovery")
+        return Evidence(
+            "validate_window", True, False, {
+                "operation": operation,
+                "candidate_id": candidate_id,
+                "window_valid": True,
+                "resource_identities_valid": True,
+                "topology_valid": True,
+                "mongo_ip_current": True,
+                "writers_absent": True,
+                "restart_policies_disabled": True,
+            }
+        )
+
+    @staticmethod
+    def _volume_fingerprint(volume: dict) -> tuple:
+        labels = volume.get("Labels") or {}
+        return (
+            volume.get("Name"),
+            volume.get("Driver"),
+            volume.get("Scope"),
+            tuple(sorted(labels.items())),
+        )
+
+    def _window_fingerprint(self, snapshot: _Snapshot) -> tuple:
+        if (
+            not self._resource_ids
+            or not self._network_ids
+            or self._volume_identity is None
+        ):
+            raise IsolationError("preflight resource identities are unavailable")
+        if any(
+            snapshot.containers[service].get("Id") != expected
+            for service, expected in self._resource_ids.items()
+        ):
+            raise IsolationError("container identity changed after preflight")
+        if any(
+            snapshot.networks[name].get("Id") != expected
+            for name, expected in self._network_ids.items()
+        ):
+            raise IsolationError("network identity changed after preflight")
+        if self._volume_fingerprint(snapshot.volume) != self._volume_identity:
+            raise IsolationError("MongoDB volume identity changed after preflight")
+        containers = tuple(
+            (
+                service,
+                container["Id"],
+                container.get("State", {}).get("Status"),
+                tuple(sorted(
+                    (
+                        network_name,
+                        state.get("IPAddress", ""),
+                        state.get("GlobalIPv6Address", ""),
+                    )
+                    for network_name, state in (
+                        container.get("NetworkSettings", {}).get("Networks") or {}
+                    ).items()
+                )),
+            )
+            for service, container in sorted(snapshot.containers.items())
+        )
+        networks = tuple(
+            (
+                name,
+                snapshot.networks[name]["Id"],
+                tuple(sorted((snapshot.networks[name].get("Containers") or {}).keys())),
+            )
+            for name in sorted(snapshot.networks)
+        )
+        return (
+            tuple(sorted(self._resource_ids.items())),
+            tuple(sorted(self._network_ids.items())),
+            self._volume_fingerprint(snapshot.volume),
+            containers,
+            networks,
+            tuple(sorted(snapshot.mongo_ips.items())),
+        )
+
+    async def wait_mongo_ready(self) -> Evidence:
+        self._ensure_unblocked()
+        if self._stage != "offline":
+            raise IsolationError("Mongo readiness requires offline-only networking")
+        deadline = time.monotonic() + self.target.operation_timeout_seconds
+        last_error = None
+        while time.monotonic() < deadline:
+            snapshot = await self._snapshot()
+            self._validate_snapshot(snapshot, "offline")
+            if snapshot.mongo_ips.get(self.target.offline_network) != self._mongo_ips.get(
+                self.target.offline_network
+            ):
+                raise IsolationError("MongoDB offline IP changed while waiting for readiness")
+            try:
+                await self._require_probe(
+                    self.target.offline_service, "ping",
+                    f"mongo-ready-{secrets.token_hex(8)}", expected="connected",
+                )
+                return Evidence("wait_mongo_ready", True, False, {
+                    "mongo_ready": True, "mongo_container_id": snapshot.containers[self.target.mongo_service]["Id"],
+                })
+            except IsolationError as error:
+                last_error = error
+                await asyncio.sleep(min(0.25, max(0, deadline - time.monotonic())))
+        raise IsolationError("MongoDB did not become ready before the operation deadline") from last_error
+
     async def probe_offline_allowed(self) -> Evidence:
         self._ensure_unblocked()
         if self._stage != "offline":
@@ -763,8 +1036,16 @@ class MongoNetworkIsolationAdapter:
             )
             if network in self._mongo_ips
         )
+        # Stopped writers have no Docker network endpoint and cannot be probed
+        # with exec. Keep probing the independent external and controller
+        # identities; the snapshot validator verifies the writers' endpoint
+        # absence against the strict inventory.
         sources = (
-            *self.target.writer_services,
+            *(
+                service for service in self.target.writer_services
+                if snapshot.containers[service].get("State", {}).get("Status")
+                == "running"
+            ),
             *self.target.external_services,
             self.target.controller_service,
         )
@@ -781,6 +1062,13 @@ class MongoNetworkIsolationAdapter:
                 "existing_sessions_blocked": True,
                 "external_writers_enumerated": True,
                 "controller_denied_during_offline": True,
+                "stopped_writer_endpoints_absent": all(
+                    snapshot.containers[service].get("State", {}).get("Status")
+                    == "exited"
+                    and snapshot.containers[service]["Id"]
+                    not in (snapshot.networks[self.target.writer_network].get("Containers") or {})
+                    for service in self.target.writer_services
+                ),
                 "denied_probes": probes,
                 "tested_mongo_ips": list(hosts),
             },
@@ -796,6 +1084,15 @@ class MongoNetworkIsolationAdapter:
     ) -> list[dict]:
         labels: list[dict] = []
         for source in sources:
+            source_state = snapshot.containers[source].get("State", {}).get("Status")
+            if source_state != "running":
+                if source in self.target.writer_services and source_state == "exited":
+                    # No exec against stopped writers; endpoint absence is
+                    # verified from the effective container/network snapshots.
+                    continue
+                raise IsolationError(
+                    f"cannot probe non-running source {source} (state={source_state!r})"
+                )
             if source in self.target.persistent_probe_services:
                 label = f"{phase}-{source}-persistent-{secrets.token_hex(8)}"
                 await self._require_probe(

@@ -125,12 +125,13 @@ def make_snapshot(target: IsolationTarget) -> _Snapshot:
     }
     networks = {
         name: {
+            "Id": f"{index:064x}",
             "Name": f"{target.project}_{name}",
             "Labels": {"com.docker.compose.project": target.project},
             "Internal": name in {target.offline_network, target.external_network},
             "Containers": {container_id: {} for container_id in members},
         }
-        for name, members in network_members.items()
+        for index, (name, members) in enumerate(network_members.items(), 1)
     }
     return _Snapshot(
         containers=containers,
@@ -147,6 +148,40 @@ def make_snapshot(target: IsolationTarget) -> _Snapshot:
             },
         },
     )
+
+
+def make_offline_snapshot(target: IsolationTarget, *, stop_writers=False) -> _Snapshot:
+    snapshot = make_snapshot(target)
+    mongo = snapshot.containers[target.mongo_service]
+    mongo_networks = mongo["NetworkSettings"]["Networks"]
+    mongo_networks.pop(f"{target.project}_{target.writer_network}")
+    mongo_networks.pop(f"{target.project}_{target.controller_network}")
+    mongo_networks[f"{target.project}_{target.offline_network}"] = {
+        "IPAddress": "172.29.3.10"
+    }
+    snapshot.networks[target.writer_network]["Containers"].pop(mongo["Id"])
+    snapshot.networks[target.controller_network]["Containers"].pop(mongo["Id"])
+    snapshot.networks[target.offline_network]["Containers"][mongo["Id"]] = {}
+    offline = snapshot.containers[target.offline_service]
+    offline["State"]["Status"] = "running"
+    offline["NetworkSettings"]["Networks"][f"{target.project}_{target.offline_network}"] = {
+        "IPAddress": "172.29.3.11"
+    }
+    snapshot.networks[target.offline_network]["Containers"][offline["Id"]] = {}
+    snapshot.mongo_ips.clear()
+    snapshot.mongo_ips.update({
+        target.offline_network: "172.29.3.10",
+        target.writer_network: "172.29.1.10",
+        target.controller_network: "172.29.2.10",
+    })
+    if stop_writers:
+        for service in target.writer_services:
+            container = snapshot.containers[service]
+            container["State"].update(Status="exited", Running=False)
+            snapshot.networks[target.writer_network]["Containers"].pop(
+                container["Id"]
+            )
+    return snapshot
 
 
 def test_target_requires_explicit_disjoint_inventories_and_session_probes(tmp_path):
@@ -166,6 +201,133 @@ def test_target_requires_explicit_disjoint_inventories_and_session_probes(tmp_pa
                 "external_services": ("writer",),
             }
         )
+
+
+def test_quarantine_allowlist_accepts_stopped_inventoried_writers(tmp_path):
+    target = make_target(tmp_path)
+    snapshot = make_snapshot(target)
+    adapter = MongoNetworkIsolationAdapter(target, runner=FakeRunner())
+    snapshot.containers[target.mongo_service]["NetworkSettings"]["Networks"].pop(
+        f"{target.project}_{target.writer_network}"
+    )
+    snapshot.containers[target.mongo_service]["NetworkSettings"]["Networks"][
+        f"{target.project}_{target.controller_network}"
+    ] = {"IPAddress": "172.29.2.10"}
+    snapshot.networks[target.writer_network]["Containers"].pop(
+        snapshot.containers[target.mongo_service]["Id"]
+    )
+    for service in target.writer_services:
+        snapshot.containers[service]["State"]["Status"] = "exited"
+        snapshot.containers[service]["State"]["Running"] = False
+        snapshot.networks[target.writer_network]["Containers"].pop(
+            snapshot.containers[service]["Id"]
+        )
+    adapter._validate_snapshot(snapshot, "quarantine")
+    snapshot.networks[target.writer_network]["Containers"]["unknown-writer-id"] = {}
+    with pytest.raises(IsolationError, match="unexpected or missing member"):
+        adapter._validate_snapshot(snapshot, "quarantine")
+
+
+def test_quarantine_does_not_allow_uninventoried_writer_network_route(tmp_path):
+    target = make_target(tmp_path)
+    snapshot = make_snapshot(target)
+    adapter = MongoNetworkIsolationAdapter(target, runner=FakeRunner())
+    snapshot.containers[target.writer_services[0]]["NetworkSettings"]["Networks"][
+        f"{target.project}_{target.controller_network}"
+    ] = {"IPAddress": "172.29.2.99"}
+    with pytest.raises(IsolationError, match="unexpected network route"):
+        adapter._validate_snapshot(snapshot, "initial")
+
+
+def test_offline_denial_probes_skip_stopped_writers(tmp_path, monkeypatch):
+    target = make_target(tmp_path)
+    snapshot = make_offline_snapshot(target, stop_writers=True)
+    adapter = MongoNetworkIsolationAdapter(target, runner=FakeRunner())
+    adapter._stage = "offline"
+    called = []
+
+    async def probe(service, operation, label, **kwargs):
+        called.append(service)
+        return {"ok": False}
+
+    monkeypatch.setattr(adapter, "_require_probe", probe)
+    asyncio.run(
+        adapter._run_denial_probes(
+            snapshot,
+            sources=(*target.writer_services, *target.external_services),
+            hosts=("172.29.3.10",),
+            phase="offline",
+        )
+    )
+    assert not set(target.writer_services).intersection(called)
+    assert target.external_services[0] in called
+
+
+def test_recover_mongo_rejects_active_writer_before_mutation(tmp_path, monkeypatch):
+    target = make_target(tmp_path)
+    runner = FakeRunner()
+    adapter = MongoNetworkIsolationAdapter(target, runner=runner)
+    snapshot = make_offline_snapshot(target)
+    adapter._stage = "offline"
+
+    async def snapshot_now():
+        return snapshot
+
+    monkeypatch.setattr(adapter, "_snapshot", snapshot_now)
+    with pytest.raises(IsolationError, match="every writer stopped"):
+        asyncio.run(adapter.recover_mongo())
+    assert runner.commands == []
+
+
+def test_preconditions_match_controller_pre_and_post_drain_phase(tmp_path, monkeypatch):
+    target = make_target(tmp_path)
+    adapter = MongoNetworkIsolationAdapter(target, runner=FakeRunner())
+    snapshot = make_snapshot(target)
+
+    async def snapshot_now():
+        return snapshot
+
+    monkeypatch.setattr(adapter, "_snapshot", snapshot_now)
+    before = asyncio.run(
+        adapter.validate_preconditions(phase="network_quarantined")
+    )
+    assert before.details["preconditions_valid"] is True
+
+    snapshot = make_offline_snapshot(target, stop_writers=True)
+    adapter._mongo_ips.update(snapshot.mongo_ips)
+    after = asyncio.run(adapter.validate_preconditions(phase="writers_drained"))
+    assert after.details["preconditions_valid"] is True
+
+
+def test_window_validation_pins_container_network_volume_and_live_ips(tmp_path, monkeypatch):
+    target = make_target(tmp_path)
+    adapter = MongoNetworkIsolationAdapter(target, runner=FakeRunner())
+    snapshot = make_offline_snapshot(target, stop_writers=True)
+    adapter._stage = "offline"
+    adapter._resource_ids = {
+        service: container["Id"] for service, container in snapshot.containers.items()
+    }
+    adapter._network_ids = {
+        name: network["Id"] for name, network in snapshot.networks.items()
+    }
+    adapter._volume_identity = adapter._volume_fingerprint(snapshot.volume)
+    adapter._mongo_ips.update(snapshot.mongo_ips)
+    adapter._window_identity = adapter._window_fingerprint(snapshot)
+
+    async def snapshot_now():
+        return snapshot
+
+    monkeypatch.setattr(adapter, "_snapshot", snapshot_now)
+    evidence = asyncio.run(adapter.validate_window(operation="open"))
+    assert evidence.details["window_valid"] is True
+    assert evidence.details["mongo_ip_current"] is True
+
+    snapshot.mongo_ips[target.offline_network] = "172.29.3.99"
+    snapshot.containers[target.mongo_service]["NetworkSettings"]["Networks"][
+        f"{target.project}_{target.offline_network}"
+    ]["IPAddress"] = "172.29.3.99"
+    with pytest.raises(IsolationError, match="topology changed|IP changed"):
+        asyncio.run(adapter.validate_window(operation="assert_active"))
 
 
 def test_docker_commands_are_project_scoped_and_have_operation_timeout(tmp_path):
@@ -354,7 +516,7 @@ def test_inspect_connections_rejects_captured_residual_hello_clients_with_saniti
     ] = {}
     snapshot.containers[target.offline_service]["NetworkSettings"]["Networks"][
         f"{target.project}_{target.offline_network}"
-    ]["IPAddress"] = "172.24.0.3"
+    ] = {"IPAddress": "172.24.0.3"}
     snapshot.mongo_ips[target.offline_network] = "172.24.0.2"
     runner = FakeRunner(
         json.dumps(
