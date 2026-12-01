@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "server": "MongoDB 8.0.38 (or locally verified compatible 8.0 image)",
+  "identities": {
+    "application": {
+      "users": ["pdf_ms3_app"],
+      "databases": ["pdf_database_dev"],
+      "purpose": "Shared MS3 API, worker and maintenance runtime identity.",
+      "privileges": [
+        {
+          "resource": { "db": "pdf_database_dev", "collection": "processed_pdfs" },
+          "actions": ["find", "insert", "update", "remove", "createIndex"]
+        },
+        {
+          "resource": { "db": "pdf_database_dev", "collection": "fs.files" },
+          "actions": ["find", "insert", "remove", "createIndex"]
+        },
+        {
+          "resource": { "db": "pdf_database_dev", "collection": "fs.chunks" },
+          "actions": ["find", "insert", "remove", "createIndex"]
+        }
+      ]
+    },
+    "backup": {
+      "users": ["pdf_mongo_backup"],
+      "databases": ["pdf_database_dev"],
+      "purpose": "Read-only mongodump of application documents and GridFS collections.",
+      "privileges": [
+        {
+          "resource": { "db": "pdf_database_dev", "collection": "" },
+          "actions": ["listCollections"]
+        },
+        {
+          "resource": { "db": "pdf_database_dev", "collection": "processed_pdfs" },
+          "actions": ["find", "listIndexes"]
+        },
+        {
+          "resource": { "db": "pdf_database_dev", "collection": "fs.files" },
+          "actions": ["find", "listIndexes"]
+        },
+        {
+          "resource": { "db": "pdf_database_dev", "collection": "fs.chunks" },
+          "actions": ["find", "listIndexes"]
+        }
+      ]
+    },
+    "restore": {
+      "users": ["pdf_mongo_restore"],
+      "databases": ["stage6_restore"],
+      "purpose": "Restore into a dedicated isolated database; never an application/runtime identity.",
+      "privileges": [
+        {
+          "resource": { "db": "stage6_restore", "collection": "" },
+          "actions": ["listCollections"]
+        },
+        {
+          "resource": { "db": "stage6_restore", "collection": "processed_pdfs" },
+          "actions": ["insert", "createIndex", "createCollection", "dropCollection"]
+        },
+        {
+          "resource": { "db": "stage6_restore", "collection": "fs.files" },
+          "actions": ["insert", "createIndex", "createCollection", "dropCollection"]
+        },
+        {
+          "resource": { "db": "stage6_restore", "collection": "fs.chunks" },
+          "actions": ["insert", "createIndex", "createCollection", "dropCollection"]
+        }
+      ]
+    },
+    "testing": {
+      "users": ["pdf_ms3_test"],
+      "databases": ["pdf_database_test"],
+      "purpose": "Test identity scoped exclusively to the dedicated test database.",
+      "inherits": "application actions scoped to pdf_database_test only"
+    },
+    "bootstrap_admin": {
+      "users": ["stage6_bootstrap"],
+      "databases": ["admin"],
+      "purpose": "Disposable fixture bootstrap only; corresponds to no runtime principal.",
+      "privileges": ["MongoDB root built-in role, exclusively inside the isolated test container"]
+    }
+  },
+  "not_granted": [
+    "root or any built-in broad runtime role",
+    "readWrite built-in (includes broader database-wide actions such as dropCollection)",
+    "backup or restore built-ins (instance-wide scope)",
+    "dropDatabase",
+    "userAdmin, userAdminAnyDatabase, role management, grant/revoke roles",
+    "cluster, server, replication, shutdown, or filesystem actions",
+    "runtime access to unrelated databases"
+  ]
+}
