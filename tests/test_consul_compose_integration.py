@@ -13,6 +13,9 @@ ENV_EXAMPLE = REPOSITORY_ROOT / ".env.example"
 GITIGNORE = REPOSITORY_ROOT / ".gitignore"
 SERVER_CONFIG = REPOSITORY_ROOT / "consul" / "server.hcl"
 CERT_GENERATOR = REPOSITORY_ROOT / "scripts" / "generate_consul_certs.py"
+TRAEFIK_CATALOG_POLICY = (
+    REPOSITORY_ROOT / "consul" / "policies" / "traefik-catalog-read.hcl"
+)
 TLS_FILES = ("ca.pem", "consul.pem", "consul-key.pem")
 BASE_SERVICES = {
     "traefik-public",
@@ -123,6 +126,10 @@ def _environment(block: str) -> dict[str, str]:
         if match:
             values[match.group(1)] = match.group(2).strip("'\"")
     return values
+
+
+def _command_values(service: str) -> list[str]:
+    return _list_values(_service_block(service), "command")
 
 
 def test_consul_service_uses_the_approved_image_and_normal_agent_config():
@@ -306,3 +313,76 @@ def test_existing_compose_services_and_startup_contracts_are_preserved():
         assert "integration_ms2" not in _list_values(
             _service_block("maintenance"), "networks"
         )
+
+
+def test_internal_traefik_uses_secure_restricted_consul_catalog_discovery():
+    internal = _service_block("traefik-internal")
+    command = _command_values("traefik-internal")
+    flattened_command = " ".join(command)
+    environment = _environment(internal)
+
+    assert "--providers.consulcatalog=true" in command
+    assert "--providers.consulcatalog.endpoint.address=consul:8501" in command
+    assert "--providers.consulcatalog.endpoint.scheme=https" in command
+    assert (
+        "--providers.consulcatalog.endpoint.tls.ca=/consul/tls/ca.pem"
+        in command
+    )
+    assert "--providers.consulcatalog.endpoint.tls.insecureskipverify=false" in command
+    assert "--providers.consulcatalog.exposedbydefault=false" in command
+    assert "--providers.consulcatalog.strictchecks=passing" in command
+    assert environment.get("CONSUL_HTTP_TOKEN") == "${CONSUL_TRAEFIK_TOKEN:?Set CONSUL_TRAEFIK_TOKEN}"
+    assert "CONSUL_MS2_TOKEN" not in environment
+    assert "CONSUL_ADMIN_TOKEN" not in environment
+    assert not re.search(r"(?i)(?:CONSUL_HTTP_TOKEN|endpoint\.token)=\S{8,}", flattened_command)
+
+    mounts = _list_values(internal, "volumes")
+    assert any(
+        mount.startswith("${CONSUL_TLS_HOST_DIR}/ca.pem:")
+        and mount.endswith(":/consul/tls/ca.pem:ro")
+        for mount in mounts
+    )
+
+
+def test_internal_consul_discovery_is_limited_to_extract_service_and_contract_route():
+    internal = _service_block("traefik-internal")
+    command = _command_values("traefik-internal")
+    policy = TRAEFIK_CATALOG_POLICY.read_text(encoding="utf-8")
+
+    assert "--providers.consulcatalog.defaultRule=Host(`traefik-internal`) && Method(`POST`) && Path(`/extract`)" in command
+    assert re.search(
+        r'(?ms)service\s+"extract-service"\s*\{\s*policy\s*=\s*"read"\s*\}',
+        policy,
+    )
+    assert not re.search(r"(?m)^\s*service_(?:prefix|identity)\s*\{", policy)
+    assert "--entrypoints.internal.address=:8080" in command
+    assert "consul" not in _list_values(internal, "depends_on")
+
+
+def test_ms2_is_not_discovered_twice_and_internal_traefik_has_no_host_port():
+    internal = _service_block("traefik-internal")
+    extract = _service_block("extract-service")
+
+    assert "--providers.docker=true" not in _command_values("traefik-internal")
+    assert "/var/run/docker.sock:/var/run/docker.sock:ro" not in _list_values(
+        internal, "volumes"
+    )
+    assert not re.search(r"(?m)^\s{4}(?:ports|expose)\s*:", internal)
+    assert not re.search(r"(?i)traefik\.", extract), (
+        "MS2's Docker labels must not create a duplicate backend"
+    )
+    assert "proxy_internal" in _list_values(extract, "networks")
+    assert "proxy_internal" in _list_values(internal, "networks")
+
+
+def test_public_traefik_keeps_its_docker_provider_contract():
+    public_command = _command_values("traefik-public")
+
+    assert "--providers.docker=true" in public_command
+    assert "--providers.docker.exposedbydefault=false" in public_command
+    assert "--providers.docker.constraints=Label(`proxy.scope`,`public`)" in public_command
+    assert "--entrypoints.web.address=:80" in public_command
+    assert "--api=false" in public_command
+    assert "127.0.0.1:${TRAEFIK_PUBLIC_HOST_PORT:-8080}:80" in _list_values(
+        _service_block("traefik-public"), "ports"
+    )

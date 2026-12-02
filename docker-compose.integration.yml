@@ -34,13 +34,20 @@ services:
     image: traefik:v3.7.13
     restart: unless-stopped
     command:
-      - "--providers.docker=true"
-      - "--providers.docker.exposedbydefault=false"
-      - "--providers.docker.constraints=Label(`proxy.scope`,`internal`)"
+      - "--providers.consulcatalog=true"
+      - "--providers.consulcatalog.endpoint.address=consul:8501"
+      - "--providers.consulcatalog.endpoint.scheme=https"
+      - "--providers.consulcatalog.endpoint.tls.ca=/consul/tls/ca.pem"
+      - "--providers.consulcatalog.endpoint.tls.insecureskipverify=false"
+      - "--providers.consulcatalog.exposedbydefault=false"
+      - "--providers.consulcatalog.strictchecks=passing"
+      - "--providers.consulcatalog.defaultRule=Host(`traefik-internal`) && Method(`POST`) && Path(`/extract`)"
       - "--entrypoints.internal.address=:8080"
       - "--api=false"
+    environment:
+      CONSUL_HTTP_TOKEN: ${CONSUL_TRAEFIK_TOKEN:?Set CONSUL_TRAEFIK_TOKEN}
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ${CONSUL_TLS_HOST_DIR}/ca.pem:/consul/tls/ca.pem:ro
     networks:
       - proxy_internal
       - integration_ms2
@@ -143,17 +150,6 @@ services:
     networks:
       - proxy_internal
       - integration_ms2
-    labels:
-      - "traefik.enable=true"
-      - "proxy.scope=internal"
-      - "traefik.docker.network=proxy_internal"
-      - "traefik.http.routers.ms2-internal.rule=PathPrefix(`/`)"
-      - "traefik.http.routers.ms2-internal.entrypoints=internal"
-      - "traefik.http.routers.ms2-internal.service=ms2"
-      - "traefik.http.services.ms2.loadbalancer.server.port=8000"
-      - "traefik.http.services.ms2.loadbalancer.healthcheck.path=/health"
-      - "traefik.http.services.ms2.loadbalancer.healthcheck.interval=10s"
-      - "traefik.http.services.ms2.loadbalancer.healthcheck.timeout=3s"
 
   # ---------------------------------------------------------------------------
   # 3. MS3 — orquestador del flujo síncrono
