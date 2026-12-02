@@ -16,6 +16,9 @@ EXPECTED_EXISTING_SERVICES = {
     "extract-service",
     "crud-service",
     "gateway-service",
+    "controller",
+    "offline",
+    "external",
 }
 
 
@@ -151,7 +154,12 @@ def test_maintenance_uses_existing_application_mongo_identity_and_database():
 def test_maintenance_preserves_existing_integration_services_and_key_contracts():
     source = _source()
 
-    assert _service_names(source) == EXPECTED_EXISTING_SERVICES | {"maintenance"}
+    assert _service_names(source) == EXPECTED_EXISTING_SERVICES | {
+        "maintenance",
+        "controller",
+        "offline",
+        "external",
+    }
     database = _service_block(source, "db")
     crud = _service_block(source, "crud-service")
     gateway = _service_block(source, "gateway-service")

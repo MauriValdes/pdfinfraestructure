@@ -102,6 +102,7 @@ services:
       start_period: 30s
     networks:
       - db_net
+      - mongo_control
     deploy:
       resources:
         limits:
@@ -162,6 +163,9 @@ services:
       context: ../pdfcrudservice
       dockerfile: Dockerfile
     restart: unless-stopped
+    entrypoint: ["python", "/opt/pdfinfra_mongo_probe.py", "supervise"]
+    volumes:
+      - ./scripts/mongo_network_probe.py:/opt/pdfinfra_mongo_probe.py:ro
     depends_on:
       # Espera a MongoDB sano antes de arrancar (el lifespan de MS3
       # falla el startup si la BD no responde).
@@ -214,6 +218,9 @@ services:
       context: ../pdfcrudservice
       dockerfile: Dockerfile
     profiles: ["maintenance"]
+    entrypoint: ["python", "/opt/pdfinfra_mongo_probe.py", "supervise"]
+    volumes:
+      - ./scripts/mongo_network_probe.py:/opt/pdfinfra_mongo_probe.py:ro
     command: ["uv", "run", "--no-sync", "python", "-m", "src.maintenance.entrypoint"]
     depends_on:
       db:
@@ -230,6 +237,52 @@ services:
       - db_net
 
   # ---------------------------------------------------------------------------
+  # Mongo isolation administration — opt-in probes without Docker socket/ports.
+  controller:
+    image: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}-crud-service
+    build:
+      context: ../pdfcrudservice
+      dockerfile: Dockerfile
+    profiles: ["controller"]
+    command: ["sleep", "infinity"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      MONGO_URL: "${MONGO_URL_DOCKER:?Defina MONGO_URL_DOCKER en el archivo .env}"
+    volumes:
+      - ./scripts/mongo_network_probe.py:/opt/pdfinfra_mongo_probe.py:ro
+    networks:
+      - mongo_control
+
+  offline:
+    image: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}-crud-service
+    build:
+      context: ../pdfcrudservice
+      dockerfile: Dockerfile
+    profiles: ["offline"]
+    command: ["sleep", "infinity"]
+    environment:
+      MONGO_URL: "${MONGO_URL_DOCKER:?Defina MONGO_URL_DOCKER en el archivo .env}"
+    volumes:
+      - ./scripts/mongo_network_probe.py:/opt/pdfinfra_mongo_probe.py:ro
+    networks:
+      - mongo_offline
+
+  external:
+    image: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}-crud-service
+    build:
+      context: ../pdfcrudservice
+      dockerfile: Dockerfile
+    profiles: ["offline"]
+    command: ["sleep", "infinity"]
+    environment:
+      MONGO_URL: "${MONGO_URL_DOCKER:?Defina MONGO_URL_DOCKER en el archivo .env}"
+    volumes:
+      - ./scripts/mongo_network_probe.py:/opt/pdfinfra_mongo_probe.py:ro
+    networks:
+      - mongo_external
+
   # 4. MS1 — único servicio de aplicación alcanzable desde Traefik público
   # ---------------------------------------------------------------------------
   gateway-service:
@@ -289,6 +342,15 @@ networks:
     driver: bridge
     internal: true
   db_net:
+    driver: bridge
+    internal: true
+  mongo_control:
+    driver: bridge
+    internal: true
+  mongo_offline:
+    driver: bridge
+    internal: true
+  mongo_external:
     driver: bridge
     internal: true
 
