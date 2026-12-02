@@ -7,451 +7,302 @@ const source = readFileSync(
   new URL("../scripts/provision_mongo_users.js", import.meta.url),
   "utf8",
 );
-
-function effectiveRole(databaseName) {
-  return {
-    inheritedRoles: [{ role: "readWrite", db: databaseName }],
-    inheritedPrivileges: ["", "system.js"].map((collection) => ({
-      resource: { db: databaseName, collection },
-      actions: ["find", "insert", "update", "remove"],
-    })),
-  };
-}
-
-function builtinRole(databaseName) {
-  const effective = effectiveRole(databaseName);
-  return {
-    role: "readWrite",
-    db: databaseName,
-    isBuiltin: true,
-    roles: [],
-    inheritedRoles: [],
-    privileges: structuredClone(effective.inheritedPrivileges),
-    inheritedPrivileges: structuredClone(effective.inheritedPrivileges),
-  };
-}
-
-function userWithApprovedAccess(databaseName) {
-  return {
-    roles: [{ role: "readWrite", db: databaseName }],
-    ...structuredClone(effectiveRole(databaseName)),
-  };
-}
+const matrix = JSON.parse(
+  readFileSync(new URL("./mongo_privileges/roles.json", import.meta.url), "utf8"),
+);
+const validConfig = {
+  databases: {
+    application: "contract_app",
+    testing: "contract_test",
+    restore: "contract_restore",
+  },
+};
 
 function runProvisioner({
-  users = {},
-  passwords = [],
-  createFailure = null,
-  getUserFailure = null,
+  config = validConfig,
+  roleMatrix = matrix,
   rootSession = true,
-  roleOverrides = {},
+  passwords = Object.fromEntries(
+    ["pdf_ms3_app", "pdf_mongo_backup", "pdf_mongo_restore", "pdf_ms3_test"].map(
+      (username) => [username, `${username}-fixture-password-123`],
+    ),
+  ),
+  configText,
+  matrixText,
+  initialUsers = [],
+  initialRoles = [],
+  failCreateUser = null,
 } = {}) {
   const state = {
-    users: structuredClone(users),
-    creates: [],
-    prompts: [],
     output: [],
-    getUserCalls: [],
-    getRoleCalls: [],
+    mongoCalls: 0,
+    users: structuredClone(initialUsers),
+    roles: structuredClone(initialRoles),
+    mutations: [],
   };
-
-  const fakeDb = {
-    getSiblingDB(databaseName) {
-      return {
-        runCommand(command) {
-          if (command.connectionStatus !== 1 || command.showPrivileges !== false) {
-            throw new Error("unexpected connection-status command");
-          }
+  let exitCode = null;
+  const siblings = new Map();
+  function sibling(databaseName) {
+    if (siblings.has(databaseName)) return siblings.get(databaseName);
+    const database = {
+      runCommand(command) {
+        if (command.connectionStatus === 1) {
           return {
             ok: 1,
             authInfo: {
               authenticatedUserRoles: rootSession
                 ? [{ role: "root", db: "admin" }]
-                : [{ role: "readWrite", db: "pdf_database_dev" }],
+                : [{ role: "readWrite", db: "contract_app" }],
             },
           };
-        },
-        getUser(username, options) {
-          state.getUserCalls.push({ databaseName, username, options });
-          if (getUserFailure === `${databaseName}:${username}`) {
-            throw new Error("sensitive simulated getUser error");
-          }
-          return state.users[databaseName]?.[username] ?? null;
-        },
-        getRole(roleName, options) {
-          state.getRoleCalls.push({ databaseName, roleName, options });
-          return roleOverrides[databaseName] ?? builtinRole(databaseName);
-        },
-        createUser(userDocument) {
-          if (createFailure === userDocument.user) {
-            throw new Error("sensitive simulated error detail");
-          }
-          state.creates.push({
-            databaseName,
-            user: userDocument.user,
-            password: userDocument.pwd,
-            roles: structuredClone(userDocument.roles),
-          });
-          state.users[databaseName] ??= {};
-          state.users[databaseName][userDocument.user] = {
-            roles: structuredClone(userDocument.roles),
+        }
+        if (command.usersInfo?.forAllDBs === true) {
+          return {
+            ok: 1,
+            users: state.users.map(({ db, user }) => ({ db, user })),
           };
-          return { ok: 1 };
-        },
-      };
-    },
-  };
-
-  let passwordIndex = 0;
-  let exitCode = null;
+        }
+        throw new Error("unexpected command");
+      },
+      getUser(username) {
+        const user = state.users.find(
+          (entry) => entry.db === databaseName && entry.user === username,
+        );
+        if (!user) return null;
+        if (user.circular) {
+          const value = {};
+          value.self = value;
+          return value;
+        }
+        const directRoles = user.roles ?? [];
+        const inheritedPrivileges = [];
+        for (const direct of directRoles) {
+          const role = state.roles.find(
+            (entry) => entry.db === direct.db && entry.role === direct.role,
+          );
+          if (role) inheritedPrivileges.push(...role.privileges);
+        }
+        return {
+          ...user,
+          roles: directRoles,
+          inheritedRoles: user.inheritedRoles ?? directRoles,
+          inheritedPrivileges: user.inheritedPrivileges ?? inheritedPrivileges,
+        };
+      },
+      getRole(roleName) {
+        return state.roles.find(
+          (entry) => entry.db === databaseName && entry.role === roleName,
+        ) ?? null;
+      },
+      createRole(role) {
+        state.mutations.push(`createRole:${databaseName}:${role.role}`);
+        state.roles.push({
+          ...structuredClone(role),
+          db: databaseName,
+          isBuiltin: false,
+          inheritedRoles: [],
+          inheritedPrivileges: structuredClone(role.privileges),
+        });
+        return { ok: 1 };
+      },
+      updateRole(roleName, update) {
+        state.mutations.push(`updateRole:${databaseName}:${roleName}`);
+        const role = state.roles.find(
+          (entry) => entry.db === databaseName && entry.role === roleName,
+        );
+        Object.assign(role, structuredClone(update), {
+          inheritedRoles: [],
+          inheritedPrivileges: structuredClone(update.privileges),
+        });
+        return { ok: 1 };
+      },
+      createUser(user) {
+        state.mutations.push(`createUser:${databaseName}:${user.user}`);
+        if (failCreateUser === user.user) throw new Error("sensitive create failure");
+        state.users.push({
+          db: databaseName,
+          ...structuredClone(user),
+          inheritedRoles: structuredClone(user.roles),
+        });
+        return { ok: 1 };
+      },
+      updateUser(username, update) {
+        state.mutations.push(`updateUser:${databaseName}:${username}`);
+        const user = state.users.find(
+          (entry) => entry.db === databaseName && entry.user === username,
+        );
+        Object.assign(user, structuredClone(update), {
+          inheritedRoles: structuredClone(update.roles ?? user.roles),
+        });
+        return { ok: 1 };
+      },
+    };
+    siblings.set(databaseName, database);
+    return database;
+  }
   const context = {
-    db: fakeDb,
-    print: (message) => state.output.push(message),
-    passwordPrompt: (prompt) => {
-      state.prompts.push(prompt);
-      return passwords[passwordIndex++];
+    process: {
+      env: {
+        PROVISION_MONGO_CONFIG_JSON: configText ?? JSON.stringify(config),
+        PROVISION_MONGO_ROLE_MATRIX_JSON: matrixText ?? JSON.stringify(roleMatrix),
+        PROVISION_MONGO_PASSWORDS_JSON: JSON.stringify(passwords),
+      },
     },
+    db: {
+      getSiblingDB(databaseName) {
+        state.mongoCalls += 1;
+        return sibling(databaseName);
+      },
+    },
+    print: (message) => state.output.push(message),
+    passwordPrompt: () => "ephemeral-contract-password-123",
     quit: (code) => {
       exitCode = code;
     },
   };
-
   vm.runInNewContext(source, context);
   return { ...state, exitCode };
 }
 
-const appRoles = [{ role: "readWrite", db: "pdf_database_dev" }];
-const testRoles = [{ role: "readWrite", db: "pdf_database_test" }];
-const validUsers = {
-  pdf_database_dev: {
-    pdf_ms3_app: userWithApprovedAccess("pdf_database_dev"),
-  },
-  pdf_database_test: {
-    pdf_ms3_test: userWithApprovedAccess("pdf_database_test"),
-  },
-};
-
-test("creates both missing users with only their own readWrite role", () => {
-  const result = runProvisioner({ passwords: ["app-pass", "test-pass"] });
-
-  assert.equal(result.exitCode, null);
-  assert.deepEqual(
-    result.creates.map(({ databaseName, user, roles }) => ({
-      databaseName,
-      user,
-      roles,
-    })),
-    [
-      { databaseName: "pdf_database_dev", user: "pdf_ms3_app", roles: appRoles },
-      { databaseName: "pdf_database_test", user: "pdf_ms3_test", roles: testRoles },
-    ],
-  );
-  assert.equal(result.prompts.length, 2);
-  assert.ok(result.getUserCalls.every((call) => call.options?.showPrivileges === true));
-  assert.deepEqual(
-    result.getRoleCalls.map(({ databaseName, roleName, options }) => ({
-      databaseName,
-      roleName,
-      options: {
-        showPrivileges: options.showPrivileges,
-        showBuiltinRoles: options.showBuiltinRoles,
-      },
-    })),
-    [],
-  );
+test("provisioner rejects invalid JSON before connecting or mutating", () => {
+  const result = runProvisioner({ configText: "{invalid" });
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.mongoCalls, 0);
+  assert.match(result.output.join("\n"), /JSON válido/);
 });
 
-test("validates MongoDB 8.0 inherited-role shapes and contextual privileges for DEV and TEST", () => {
-  const result = runProvisioner({ users: validUsers });
-
-  assert.equal(result.exitCode, null);
-  assert.equal(result.creates.length, 0);
-  assert.equal(result.prompts.length, 0);
-  assert.deepEqual(result.users, validUsers);
-  assert.deepEqual(result.users.pdf_database_dev.pdf_ms3_app.inheritedRoles, [
-    { role: "readWrite", db: "pdf_database_dev" },
-  ]);
-  assert.deepEqual(result.users.pdf_database_test.pdf_ms3_test.inheritedRoles, [
-    { role: "readWrite", db: "pdf_database_test" },
-  ]);
-  assert.ok(
-    result.users.pdf_database_dev.pdf_ms3_app.inheritedPrivileges.every(
-      ({ resource }) => resource.db === "pdf_database_dev",
-    ),
-  );
-  assert.ok(
-    result.users.pdf_database_test.pdf_ms3_test.inheritedPrivileges.every(
-      ({ resource }) => resource.db === "pdf_database_test",
-    ),
-  );
-  assert.ok(result.getUserCalls.every((call) => call.options?.showPrivileges === true));
-  assert.deepEqual(
-    result.getRoleCalls.map(({ databaseName, roleName, options }) => ({
-      databaseName,
-      roleName,
-      options: {
-        showPrivileges: options.showPrivileges,
-        showBuiltinRoles: options.showBuiltinRoles,
-      },
-    })),
-    [
-      {
-        databaseName: "pdf_database_dev",
-        roleName: "readWrite",
-        options: { showPrivileges: true, showBuiltinRoles: true },
-      },
-      {
-        databaseName: "pdf_database_test",
-        roleName: "readWrite",
-        options: { showPrivileges: true, showBuiltinRoles: true },
-      },
-    ],
-  );
+test("provisioner requires a verified bootstrap root session", () => {
+  const result = runProvisioner({ rootSession: false });
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.mongoCalls, 1);
+  assert.match(result.output.join("\n"), /rol root en admin/);
 });
 
-test("creates only the missing account and does not change the existing user", () => {
-  const users = {
-    pdf_database_dev: {
-      pdf_ms3_app: {
-        ...userWithApprovedAccess("pdf_database_dev"),
-        marker: "preserve",
+test("provisioner rejects duplicate database namespaces before connecting", () => {
+  const result = runProvisioner({
+    config: {
+      databases: {
+        application: "shared",
+        testing: "shared",
+        restore: "restore_target",
       },
     },
-  };
-  const result = runProvisioner({ users, passwords: ["test-pass"] });
-
-  assert.equal(result.exitCode, null);
-  assert.deepEqual(
-    result.creates.map(({ databaseName, user }) => ({ databaseName, user })),
-    [{ databaseName: "pdf_database_test", user: "pdf_ms3_test" }],
-  );
-  assert.deepEqual(result.users.pdf_database_dev.pdf_ms3_app, users.pdf_database_dev.pdf_ms3_app);
+  });
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.mongoCalls, 0);
+  assert.match(result.output.join("\n"), /bases de datos distintas/);
 });
 
-test("aborts without creating users when an account has additional roles", () => {
-  const users = {
-    pdf_database_dev: {
-      pdf_ms3_app: {
-        roles: [...appRoles, { role: "dbAdmin", db: "pdf_database_dev" }],
-      },
+test("provisioner rejects unsafe actions in the contractual role matrix", () => {
+  const invalidMatrix = structuredClone(matrix);
+  invalidMatrix.identities.application.privileges[0].actions.push("dropDatabase");
+  const result = runProvisioner({ roleMatrix: invalidMatrix });
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.mongoCalls, 0);
+  assert.match(result.output.join("\n"), /privilegios aprobados/);
+});
+
+test("provisioner rejects any privilege drift, including backup writes", () => {
+  const altered = structuredClone(matrix);
+  altered.identities.backup.privileges[1].actions.push("insert");
+  const result = runProvisioner({ roleMatrix: altered });
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.mutations.length, 0);
+  assert.match(result.output.join("\n"), /privilegios aprobados/);
+});
+
+test("provisioner rejects duplicate collections in the approved privilege matrix", () => {
+  const altered = structuredClone(matrix);
+  altered.identities.application.privileges[2].resource.collection = "fs.files";
+  const result = runProvisioner({ roleMatrix: altered });
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.mongoCalls, 0);
+  assert.equal(result.mutations.length, 0);
+  assert.match(result.output.join("\n"), /privilegios aprobados/);
+});
+
+test("provisioner rejects missing collections in the approved privilege matrix", () => {
+  const altered = structuredClone(matrix);
+  altered.identities.application.privileges = altered.identities.application.privileges
+    .filter(({ resource }) => resource.collection !== "fs.chunks");
+  const result = runProvisioner({ roleMatrix: altered });
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.mongoCalls, 0);
+  assert.equal(result.mutations.length, 0);
+  assert.match(result.output.join("\n"), /privilegios aprobados/);
+});
+
+test("provisioner rejects managed-role consumers on another database before mutation", () => {
+  const result = runProvisioner({
+    initialUsers: [{
+      db: "unrelated_db",
+      user: "unrelated_principal",
+      roles: [],
+      inheritedRoles: [{ role: matrix.identities.application.roleName, db: "contract_app" }],
+    }],
+  });
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.mutations.length, 0);
+  assert.match(result.output.join("\n"), /asignado a una identidad ajena/);
+});
+
+test("provisioner keeps earlier safe creations when later creation fails", () => {
+  const secret = "safe-fixture-secret-123456";
+  const result = runProvisioner({
+    passwords: {
+      pdf_ms3_app: secret,
+      pdf_mongo_backup: "backup-fixture-secret-123456",
+      pdf_mongo_restore: "restore-fixture-secret-123456",
+      pdf_ms3_test: "testing-fixture-secret-123456",
     },
-  };
-  const result = runProvisioner({ users, passwords: ["test-pass"] });
-
+    failCreateUser: "pdf_ms3_test",
+  });
   assert.equal(result.exitCode, 1);
-  assert.equal(result.creates.length, 0);
-  assert.match(result.output.join("\n"), /roles distintos/);
+  assert.ok(result.users.some((user) => user.user === "pdf_ms3_app"));
+  assert.ok(!result.users.some((user) => user.user === "pdf_ms3_test"));
+  assert.match(result.output.join("\n"), /cambios anteriores se conservaron/);
+  assert.doesNotMatch(result.output.join("\n"), /sensitive create failure|safe-fixture-secret/);
 });
 
-test("aborts without creating users when a role differs from the approved role", () => {
-  const users = {
-    pdf_database_dev: {
-      pdf_ms3_app: { roles: [{ role: "readWrite", db: "pdf_database_test" }] },
+test("provisioner redacts URI and injected secret from unexpected diagnostics", () => {
+  const secret = "circular-fixture-secret-123456";
+  const result = runProvisioner({
+    passwords: {
+      pdf_ms3_app: secret,
+      pdf_mongo_backup: "backup-fixture-secret-123456",
+      pdf_mongo_restore: "restore-fixture-secret-123456",
+      pdf_ms3_test: "testing-fixture-secret-123456",
     },
-  };
-  const result = runProvisioner({ users, passwords: ["test-pass"] });
-
+    initialUsers: [{
+      db: "contract_app",
+      user: "pdf_ms3_app",
+      roles: [],
+      circular: true,
+    }],
+  });
+  const output = result.output.join("\n");
   assert.equal(result.exitCode, 1);
-  assert.equal(result.creates.length, 0);
+  assert.doesNotMatch(output, new RegExp(secret));
+  assert.doesNotMatch(output, /mongodb:\/\/injected:/);
 });
 
-test("aborts if a username exists in the other authentication database", () => {
-  const users = {
-    pdf_database_test: {
-      pdf_ms3_app: userWithApprovedAccess("pdf_database_test"),
-    },
-  };
-  const result = runProvisioner({ users, passwords: ["app-pass", "test-pass"] });
-
+test("provisioner rejects ambiguous and duplicate identity configuration", () => {
+  const invalidMatrix = structuredClone(matrix);
+  invalidMatrix.identities.testing.users = ["pdf_ms3_app"];
+  const result = runProvisioner({ roleMatrix: invalidMatrix });
   assert.equal(result.exitCode, 1);
-  assert.equal(result.creates.length, 0);
-  assert.match(result.output.join("\n"), /base de autenticación inesperada/);
+  assert.equal(result.mongoCalls, 0);
+  assert.match(result.output.join("\n"), /únicos/);
 });
 
-test("prevalidates both accounts before creating when the second has a conflict", () => {
-  const users = {
-    pdf_database_test: {
-      pdf_ms3_test: {
-        roles: [{ role: "dbAdmin", db: "pdf_database_test" }],
-        ...structuredClone(effectiveRole("pdf_database_test")),
-      },
-    },
-  };
-  const result = runProvisioner({ users, passwords: ["app-pass"] });
-
-  assert.equal(result.exitCode, 1);
-  assert.equal(result.creates.length, 0);
-  assert.equal(result.prompts.length, 0);
-});
-
-test("does not change existing passwords", () => {
+test("provisioner diagnostics never expose injected credentials or MongoDB URIs", () => {
+  const secret = "fixture-secret-never-print-this";
   const result = runProvisioner({
-    users: validUsers,
-    passwords: ["must-not-be-requested"],
+    passwords: { pdf_ms3_app: secret },
+    configText: `{"databases":{"application":"same","testing":"same","restore":"target"},"uri":"mongodb://user:${secret}@host/db"}`,
   });
-
-  assert.equal(result.exitCode, null);
-  assert.equal(result.creates.length, 0);
-  assert.equal(result.prompts.length, 0);
-});
-
-test("rejects a session without the root role", () => {
-  const result = runProvisioner({ passwords: ["unused"], rootSession: false });
-
+  const output = result.output.join("\n");
   assert.equal(result.exitCode, 1);
-  assert.equal(result.getUserCalls.length, 0);
-  assert.equal(result.creates.length, 0);
-  assert.equal(result.prompts.length, 0);
-});
-
-for (const username of ["pdf_ms3_app", "pdf_ms3_test"]) {
-  test(`rejects ${username} when it already exists in admin`, () => {
-    const users = {
-      admin: {
-        [username]: { roles: [{ role: "root", db: "admin" }] },
-      },
-    };
-    const result = runProvisioner({ users, passwords: ["unused", "unused"] });
-
-    assert.equal(result.exitCode, 1);
-    assert.equal(result.creates.length, 0);
-    assert.equal(result.prompts.length, 0);
-    assert.ok(
-      result.getUserCalls.some(
-        (call) => call.databaseName === "admin" && call.username === username,
-      ),
-    );
-    assert.deepEqual(
-      result.getUserCalls
-        .filter((call) => call.databaseName === "admin")
-        .map((call) => call.username)
-        .sort(),
-      ["pdf_ms3_app", "pdf_ms3_test"],
-    );
-  });
-}
-
-test("rejects additional inherited roles", () => {
-  const user = userWithApprovedAccess("pdf_database_dev");
-  user.inheritedRoles.push({ role: "dbAdmin", db: "pdf_database_dev" });
-  const result = runProvisioner({
-    users: { pdf_database_dev: { pdf_ms3_app: user } },
-    passwords: ["unused"],
-  });
-
-  assert.equal(result.exitCode, 1);
-  assert.equal(result.creates.length, 0);
-});
-
-test("rejects effective privileges on another database", () => {
-  const user = userWithApprovedAccess("pdf_database_dev");
-  user.inheritedPrivileges.push({
-    resource: { db: "pdf_database_test", collection: "" },
-    actions: ["find"],
-  });
-  const result = runProvisioner({
-    users: { pdf_database_dev: { pdf_ms3_app: user } },
-    passwords: ["unused"],
-  });
-
-  assert.equal(result.exitCode, 1);
-  assert.equal(result.creates.length, 0);
-});
-
-test("rejects additional effective resources in the expected database", () => {
-  const user = userWithApprovedAccess("pdf_database_dev");
-  user.inheritedPrivileges.push({
-    resource: { db: "pdf_database_dev", collection: "extra_collection" },
-    actions: ["find"],
-  });
-  const result = runProvisioner({
-    users: { pdf_database_dev: { pdf_ms3_app: user } },
-    passwords: ["unused"],
-  });
-
-  assert.equal(result.exitCode, 1);
-  assert.equal(result.creates.length, 0);
-});
-
-test("rejects additional effective actions on the expected database", () => {
-  const user = userWithApprovedAccess("pdf_database_dev");
-  user.inheritedPrivileges[0].actions.push("dropDatabase");
-  const result = runProvisioner({
-    users: { pdf_database_dev: { pdf_ms3_app: user } },
-    passwords: ["unused"],
-  });
-
-  assert.equal(result.exitCode, 1);
-  assert.equal(result.creates.length, 0);
-});
-
-test("rejects a built-in role response scoped to admin instead of the target database", () => {
-  const role = builtinRole("pdf_database_dev");
-  role.db = "admin";
-  role.privileges.forEach(({ resource }) => {
-    resource.db = "admin";
-  });
-  role.inheritedPrivileges.forEach(({ resource }) => {
-    resource.db = "admin";
-  });
-  const result = runProvisioner({
-    users: { pdf_database_dev: { pdf_ms3_app: userWithApprovedAccess("pdf_database_dev") } },
-    passwords: ["unused"],
-    roleOverrides: { pdf_database_dev: role },
-  });
-
-  assert.equal(result.exitCode, 1);
-  assert.equal(result.creates.length, 0);
-});
-
-test("rejects effective global or cluster privileges", () => {
-  for (const resource of [{ cluster: true }, { anyResource: true }]) {
-    const user = userWithApprovedAccess("pdf_database_dev");
-    user.inheritedPrivileges.push({ resource, actions: ["find"] });
-    const result = runProvisioner({
-      users: { pdf_database_dev: { pdf_ms3_app: user } },
-      passwords: ["unused"],
-    });
-
-    assert.equal(result.exitCode, 1);
-    assert.equal(result.creates.length, 0);
-  }
-});
-
-test("sanitizes getUser errors and performs no creation", () => {
-  const result = runProvisioner({
-    getUserFailure: "pdf_database_dev:pdf_ms3_app",
-    passwords: ["unused", "unused"],
-  });
-
-  assert.equal(result.exitCode, 1);
-  assert.equal(result.creates.length, 0);
-  assert.doesNotMatch(result.output.join("\n"), /sensitive simulated getUser error/);
-});
-
-test("sanitizes failure when creating the first account", () => {
-  const result = runProvisioner({
-    passwords: ["app-pass", "test-pass"],
-    createFailure: "pdf_ms3_app",
-  });
-
-  assert.equal(result.exitCode, 1);
-  assert.equal(result.creates.length, 0);
-  assert.doesNotMatch(result.output.join("\n"), /sensitive simulated error detail|app-pass|test-pass/);
-  assert.match(result.output.join("\n"), /No se creó ninguna cuenta/);
-});
-
-test("keeps an earlier creation if a later creation fails and sanitizes the error", () => {
-  const result = runProvisioner({
-    passwords: ["app-pass", "test-pass"],
-    createFailure: "pdf_ms3_test",
-  });
-
-  assert.equal(result.exitCode, 1);
-  assert.deepEqual(
-    result.creates.map(({ user }) => user),
-    ["pdf_ms3_app"],
-  );
-  assert.doesNotMatch(result.output.join("\n"), /sensitive simulated error detail|app-pass|test-pass/);
-  assert.match(result.output.join("\n"), /No se realizó rollback automático/);
+  assert.doesNotMatch(output, new RegExp(secret));
+  assert.doesNotMatch(output, /mongodb:\/\/user:/);
 });

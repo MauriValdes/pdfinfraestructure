@@ -18,4 +18,5 @@ markers = [
     "security: pruebas unitarias de salvaguardas y configuración",
     "integration_http: integración HTTP real con el entorno Docker TEST",
     "resilience: pruebas opcionales de indisponibilidad y recuperación",
+    "mongo_isolation: laboratorio Docker desechable 6.9.1.a (opt-in)",
 ]

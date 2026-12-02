@@ -1,0 +1,9 @@
+FROM mongo:8.0.38 AS mongo-tools
+
+FROM python:3.12-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgssapi-krb5-2 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=mongo-tools /usr/bin/mongodump /usr/local/bin/mongodump
+RUN pip install --no-cache-dir pymongo==4.10.1
+WORKDIR /lab
