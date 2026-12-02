@@ -1366,3 +1366,14 @@ class MongoNetworkIsolationAdapter:
         if not address:
             raise IsolationError(f"service {service} has no IP on {network}")
         return address.split("/", 1)[0]
+
+
+def build_mongo_network_isolation_adapter(
+    config: Mapping[str, object],
+    *,
+    compose_inventory: Mapping[str, object],
+    runner: CommandRunner,
+) -> MongoNetworkIsolationAdapter:
+    """Construct the configured infrastructure adapter without operating Docker."""
+    target = build_isolation_target(config, compose_inventory=compose_inventory)
+    return MongoNetworkIsolationAdapter(target, runner=runner)
