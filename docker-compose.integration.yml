@@ -43,6 +43,33 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
       - proxy_internal
+      - integration_ms2
+
+  # ---------------------------------------------------------------------------
+  # Consul — catálogo interno; sin publicación de API ni dependencia de arranque
+  # ---------------------------------------------------------------------------
+  consul:
+    image: hashicorp/consul:2.1.0
+    restart: unless-stopped
+    command: ["agent", "-config-file=/consul/config/server.hcl"]
+    volumes:
+      - consul_data:/consul/data
+      - ./consul/server.hcl:/consul/config/server.hcl:ro
+      - ${CONSUL_TLS_HOST_DIR}/ca.pem:/consul/tls/ca.pem:ro
+      - ${CONSUL_TLS_HOST_DIR}/consul.pem:/consul/tls/consul.pem:ro
+      - ${CONSUL_TLS_HOST_DIR}/consul-key.pem:/consul/tls/consul-key.pem:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          wget --ca-certificate=/consul/tls/ca.pem -qO-
+          https://127.0.0.1:8501/v1/status/leader | grep -q .
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - integration_ms2
 
   # ---------------------------------------------------------------------------
   # 1. MongoDB — única persistencia; aislado en db_net (solo MS3)
@@ -88,6 +115,14 @@ services:
       # Admisión por réplica (Factor 8): misma cuota que en los benchmarks
       # de una instancia. Con 5 réplicas la capacidad agregada es 5 × 2 = 10.
       MAX_ADMITTED_EXTRACTIONS: ${MAX_ADMITTED_EXTRACTIONS:-2}
+      # Consul es opcional para preservar el arranque degradado de MS2.
+      CONSUL_ENABLED: ${CONSUL_ENABLED:-true}
+      CONSUL_URL: ${CONSUL_URL_DOCKER:-https://consul:8501}
+      CONSUL_TOKEN: ${CONSUL_MS2_TOKEN:-}
+      CONSUL_CA_FILE: /consul/tls/ca.pem
+      CONSUL_TIMEOUT_SECONDS: ${CONSUL_TIMEOUT_SECONDS:-5}
+    volumes:
+      - ${CONSUL_TLS_HOST_DIR}/ca.pem:/consul/tls/ca.pem:ro
     # Misma cuota por réplica usada en los benchmarks de una instancia
     # (pdfextractext/docker-compose.yml). El límite es por contenedor.
     deploy:
@@ -105,6 +140,7 @@ services:
       start_period: 10s
     networks:
       - proxy_internal
+      - integration_ms2
     labels:
       - "traefik.enable=true"
       - "proxy.scope=internal"
@@ -227,6 +263,10 @@ networks:
     name: proxy_internal
     driver: bridge
     internal: true
+  integration_ms2:
+    name: integration_ms2
+    driver: bridge
+    internal: true
   db_net:
     name: db_net
     driver: bridge
@@ -238,3 +278,5 @@ networks:
 volumes:
   mongo_data:
     name: pdfinfraestructure_mongo_data
+  consul_data:
+    name: pdfinfraestructure_consul_data
