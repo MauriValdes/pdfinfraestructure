@@ -2,6 +2,7 @@
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -30,6 +31,9 @@ def target_config(project_directory: Path, compose_file: Path, project="fixture-
         "offline_network": "fixture_offline",
         "external_network": "fixture_external",
         "writer_services": ("fixture_writer",),
+        "writer_network_allowlist": {
+            "fixture_writer": ("fixture_writers",),
+        },
         "external_services": ("fixture_external_writer",),
         "controller_service": "fixture_controller",
         "offline_service": "fixture_offline_client",
@@ -159,8 +163,43 @@ def test_factory_result_exposes_offline_endpoint_as_public_evidence(
     # test setup only; the consumer reads the endpoint from public Evidence.
     adapter._stage = "offline"
     adapter._mongo_ips[config["offline_network"]] = "172.29.3.10"
-    monkeypatch.setattr(adapter, "_snapshot", AsyncMock(return_value=object()))
+    adapter._window_identity = ("verified-window",)
+    endpoint = {
+        "host": "172.29.3.10",
+        "port": 27017,
+        "container_id": "a" * 64,
+        "project": config["project"],
+        "network": config["offline_network"],
+        "network_name": f"{config['project']}_{config['offline_network']}",
+        "network_id": "b" * 64,
+        "volume": f"{config['project']}_{config['mongo_volume']}",
+        "volume_driver": "local",
+        "volume_scope": "local",
+    }
+    monkeypatch.setattr(
+        adapter,
+        "validate_window",
+        AsyncMock(
+            return_value=isolation.Evidence(
+                "validate_window",
+                True,
+                False,
+                {"mongo_endpoint": endpoint},
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        adapter,
+        "_snapshot",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                mongo_ips={config["offline_network"]: "172.29.3.10"}
+            )
+        ),
+    )
     monkeypatch.setattr(adapter, "_validate_snapshot", MagicMock())
+    monkeypatch.setattr(adapter, "_window_fingerprint", MagicMock(return_value=adapter._window_identity))
+    monkeypatch.setattr(adapter, "_mongo_endpoint", MagicMock(return_value=endpoint))
     monkeypatch.setattr(
         adapter,
         "_require_probe",
@@ -173,5 +212,6 @@ def test_factory_result_exposes_offline_endpoint_as_public_evidence(
     assert evidence.verified is True
     assert evidence.simulated is False
     assert evidence.details["mongo_ip"] == "172.29.3.10"
+    assert evidence.details["mongo_endpoint"] == endpoint
     assert not hasattr(evidence, "safe_to_mutate")
     assert runner.calls == []

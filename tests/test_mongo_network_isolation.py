@@ -42,6 +42,10 @@ def make_target(tmp_path: Path) -> IsolationTarget:
         offline_network="offline",
         external_network="external",
         writer_services=("writer", "restart_probe"),
+        writer_network_allowlist={
+            "writer": ("writers",),
+            "restart_probe": ("writers",),
+        },
         external_services=("external_probe",),
         controller_service="controller",
         offline_service="offline_client",
@@ -62,7 +66,10 @@ def make_snapshot(target: IsolationTarget) -> _Snapshot:
     ids = {name: f"{index:064x}" for index, name in enumerate(service_names, 1)}
     networks_for = {
         target.mongo_service: (target.writer_network, target.controller_network),
-        **{name: (target.writer_network,) for name in target.writer_services},
+        **{
+            name: target.writer_network_allowlist[name]
+            for name in target.writer_services
+        },
         **{name: (target.external_network,) for name in target.external_services},
         target.controller_service: (target.controller_network,),
         target.offline_service: (target.offline_network,),
@@ -123,6 +130,16 @@ def make_snapshot(target: IsolationTarget) -> _Snapshot:
         ),
         target.external_network: {ids[name] for name in target.external_services},
     }
+    for network_name in {
+        network
+        for networks in target.writer_network_allowlist.values()
+        for network in networks
+    } - set(network_members):
+        network_members[network_name] = {
+            ids[service]
+            for service in target.writer_services
+            if network_name in target.writer_network_allowlist[service]
+        }
     networks = {
         name: {
             "Id": f"{index:064x}",
@@ -142,6 +159,8 @@ def make_snapshot(target: IsolationTarget) -> _Snapshot:
         },
         volume={
             "Name": f"{target.project}_{target.mongo_volume}",
+            "Driver": "local",
+            "Scope": "local",
             "Labels": {
                 "com.docker.compose.project": target.project,
                 "com.docker.compose.volume": target.mongo_volume,
@@ -178,9 +197,8 @@ def make_offline_snapshot(target: IsolationTarget, *, stop_writers=False) -> _Sn
         for service in target.writer_services:
             container = snapshot.containers[service]
             container["State"].update(Status="exited", Running=False)
-            snapshot.networks[target.writer_network]["Containers"].pop(
-                container["Id"]
-            )
+            for network in target.writer_network_allowlist[service]:
+                snapshot.networks[network]["Containers"].pop(container["Id"], None)
     return snapshot
 
 
@@ -330,6 +348,180 @@ def test_window_validation_pins_container_network_volume_and_live_ips(tmp_path, 
         asyncio.run(adapter.validate_window(operation="assert_active"))
 
 
+def _prepare_verified_offline_adapter(adapter, snapshot):
+    adapter._stage = "offline"
+    adapter._resource_ids = {
+        service: container["Id"] for service, container in snapshot.containers.items()
+    }
+    adapter._network_ids = {
+        name: network["Id"] for name, network in snapshot.networks.items()
+    }
+    adapter._volume_identity = adapter._volume_fingerprint(snapshot.volume)
+    adapter._mongo_ips.update(snapshot.mongo_ips)
+    adapter._window_identity = adapter._window_fingerprint(snapshot)
+
+
+def test_offline_probe_evidence_publishes_the_fully_bound_mongo_endpoint(
+    tmp_path, monkeypatch
+):
+    target = make_target(tmp_path)
+    adapter = MongoNetworkIsolationAdapter(target, runner=FakeRunner())
+    snapshot = make_offline_snapshot(target, stop_writers=True)
+    _prepare_verified_offline_adapter(adapter, snapshot)
+
+    async def snapshot_now():
+        return snapshot
+
+    async def connected_probe(*_args, **_kwargs):
+        return {"ok": True, "kind": "connected", "error": None}
+
+    monkeypatch.setattr(adapter, "_snapshot", snapshot_now)
+    monkeypatch.setattr(adapter, "_require_probe", connected_probe)
+
+    evidence = asyncio.run(adapter.probe_offline_allowed())
+
+    assert evidence.details["mongo_endpoint"] == {
+        "host": "172.29.3.10",
+        "port": 27017,
+        "container_id": snapshot.containers[target.mongo_service]["Id"],
+        "project": target.project,
+        "network": target.offline_network,
+        "network_name": f"{target.project}_{target.offline_network}",
+        "network_id": snapshot.networks[target.offline_network]["Id"],
+        "volume": f"{target.project}_{target.mongo_volume}",
+        "volume_driver": snapshot.volume["Driver"],
+        "volume_scope": snapshot.volume["Scope"],
+    }
+    assert evidence.details["mongo_ip"] == evidence.details["mongo_endpoint"]["host"]
+
+
+def test_window_validation_returns_current_endpoint_identity(tmp_path, monkeypatch):
+    target = make_target(tmp_path)
+    adapter = MongoNetworkIsolationAdapter(target, runner=FakeRunner())
+    snapshot = make_offline_snapshot(target, stop_writers=True)
+    _prepare_verified_offline_adapter(adapter, snapshot)
+
+    async def snapshot_now():
+        return snapshot
+
+    monkeypatch.setattr(adapter, "_snapshot", snapshot_now)
+
+    evidence = asyncio.run(adapter.validate_window(operation="assert_active"))
+
+    assert evidence.details["mongo_endpoint"]["host"] == "172.29.3.10"
+    assert evidence.details["mongo_endpoint"]["port"] == 27017
+    assert evidence.details["mongo_endpoint"]["container_id"] == snapshot.containers["mongo"]["Id"]
+    assert evidence.details["mongo_endpoint"]["project"] == target.project
+    assert evidence.details["mongo_endpoint"]["network"] == target.offline_network
+    assert evidence.details["mongo_endpoint"]["volume"] == f"{target.project}_{target.mongo_volume}"
+
+
+def test_endpoint_evidence_rejects_missing_or_unexpected_mongo_port(
+    tmp_path, monkeypatch
+):
+    target = make_target(tmp_path)
+    adapter = MongoNetworkIsolationAdapter(target, runner=FakeRunner())
+    snapshot = make_offline_snapshot(target, stop_writers=True)
+    _prepare_verified_offline_adapter(adapter, snapshot)
+    ports = snapshot.containers[target.mongo_service]["NetworkSettings"]["Ports"]
+    del ports["27017/tcp"]
+    ports["27018/tcp"] = None
+
+    async def snapshot_now():
+        return snapshot
+
+    monkeypatch.setattr(adapter, "_snapshot", snapshot_now)
+
+    with pytest.raises(IsolationError, match="27017/tcp|MongoDB endpoint"):
+        asyncio.run(adapter.validate_window(operation="assert_active"))
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("container_identity", "container identity changed|unexpected or missing member"),
+        ("network_identity", "network identity changed"),
+        ("volume_identity", "volume identity changed"),
+        ("alternate_mongo_route", "MongoDB network allowlist mismatch"),
+    ],
+)
+def test_window_endpoint_evidence_rejects_identity_volume_and_topology_changes(
+    tmp_path, monkeypatch, change, message
+):
+    target = make_target(tmp_path)
+    adapter = MongoNetworkIsolationAdapter(target, runner=FakeRunner())
+    snapshot = make_offline_snapshot(target, stop_writers=True)
+    _prepare_verified_offline_adapter(adapter, snapshot)
+    if change == "container_identity":
+        snapshot.containers[target.mongo_service]["Id"] = "f" * 64
+    elif change == "network_identity":
+        snapshot.networks[target.offline_network]["Id"] = "e" * 64
+    elif change == "volume_identity":
+        snapshot.volume["Name"] = "other_project_mongo_data"
+    elif change == "alternate_mongo_route":
+        snapshot.containers[target.mongo_service]["NetworkSettings"]["Networks"][
+            f"{target.project}_external"
+        ] = {"IPAddress": "172.29.8.10"}
+
+    async def snapshot_now():
+        return snapshot
+
+    monkeypatch.setattr(adapter, "_snapshot", snapshot_now)
+
+    with pytest.raises(IsolationError, match=message):
+        asyncio.run(adapter.validate_window(operation="assert_active"))
+
+
+def test_offline_probe_never_returns_endpoint_evidence_when_connectivity_fails(
+    tmp_path, monkeypatch
+):
+    target = make_target(tmp_path)
+    adapter = MongoNetworkIsolationAdapter(target, runner=FakeRunner())
+    snapshot = make_offline_snapshot(target, stop_writers=True)
+    _prepare_verified_offline_adapter(adapter, snapshot)
+
+    async def snapshot_now():
+        return snapshot
+
+    async def failed_probe(*_args, **_kwargs):
+        raise IsolationError("offline Mongo positive connectivity probe failed")
+
+    monkeypatch.setattr(adapter, "_snapshot", snapshot_now)
+    monkeypatch.setattr(adapter, "_require_probe", failed_probe)
+
+    with pytest.raises(IsolationError, match="positive connectivity probe failed"):
+        asyncio.run(adapter.probe_offline_allowed())
+
+
+def test_offline_probe_revalidates_identity_after_connectivity_checks(
+    tmp_path, monkeypatch
+):
+    target = make_target(tmp_path)
+    adapter = MongoNetworkIsolationAdapter(target, runner=FakeRunner())
+    snapshot = make_offline_snapshot(target, stop_writers=True)
+    _prepare_verified_offline_adapter(adapter, snapshot)
+    calls = 0
+
+    async def snapshot_now():
+        return snapshot
+
+    async def connected_probe(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            snapshot.containers[target.mongo_service]["NetworkSettings"]["Networks"][
+                f"{target.project}_{target.offline_network}"
+            ]["IPAddress"] = "172.29.3.99"
+            snapshot.mongo_ips[target.offline_network] = "172.29.3.99"
+        return {"ok": True, "kind": "connected", "error": None}
+
+    monkeypatch.setattr(adapter, "_snapshot", snapshot_now)
+    monkeypatch.setattr(adapter, "_require_probe", connected_probe)
+
+    with pytest.raises(IsolationError, match="topology changed|IP changed"):
+        asyncio.run(adapter.probe_offline_allowed())
+
+
 def test_docker_commands_are_project_scoped_and_have_operation_timeout(tmp_path):
     target = make_target(tmp_path)
     runner = FakeRunner()
@@ -367,6 +559,52 @@ def test_effective_initial_allowlist_accepts_only_expected_members_and_volume(tm
 
     snapshot.networks[target.writer_network]["Containers"]["unexpected-container"] = {}
     with pytest.raises(IsolationError, match="unexpected or missing member"):
+        adapter._validate_snapshot(snapshot, "initial")
+
+
+def test_explicit_writer_routes_are_accepted_but_unlisted_routes_fail_closed(tmp_path):
+    base = make_target(tmp_path)
+    target = IsolationTarget(
+        **{
+            **base.__dict__,
+            "writer_network_allowlist": {
+                "writer": ("writers", "app_net"),
+                "restart_probe": ("writers",),
+            },
+        }
+    )
+    snapshot = make_snapshot(target)
+    adapter = MongoNetworkIsolationAdapter(target, runner=FakeRunner())
+
+    adapter._validate_snapshot(snapshot, "initial")
+
+    snapshot.containers["writer"]["NetworkSettings"]["Networks"][
+        f"{target.project}_proxy_internal"
+    ] = {"IPAddress": "172.29.5.10"}
+    with pytest.raises(IsolationError, match="unexpected network route"):
+        adapter._validate_snapshot(snapshot, "initial")
+
+
+def test_writer_extra_declared_network_cannot_become_an_alternate_mongo_route(tmp_path):
+    base = make_target(tmp_path)
+    target = IsolationTarget(
+        **{
+            **base.__dict__,
+            "writer_network_allowlist": {
+                "writer": ("writers", "app_net"),
+                "restart_probe": ("writers",),
+            },
+        }
+    )
+    snapshot = make_snapshot(target)
+    adapter = MongoNetworkIsolationAdapter(target, runner=FakeRunner())
+    mongo = snapshot.containers[target.mongo_service]
+    mongo["NetworkSettings"]["Networks"][f"{target.project}_app_net"] = {
+        "IPAddress": "172.29.5.2"
+    }
+    snapshot.networks["app_net"]["Containers"][mongo["Id"]] = {}
+
+    with pytest.raises(IsolationError, match="MongoDB network allowlist mismatch"):
         adapter._validate_snapshot(snapshot, "initial")
 
 

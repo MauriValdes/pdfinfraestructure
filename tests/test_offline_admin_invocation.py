@@ -50,6 +50,9 @@ def target_config(project_directory: Path, compose_file: Path):
         "offline_network": "fixture_offline",
         "external_network": "fixture_external",
         "writer_services": ("fixture_writer",),
+        "writer_network_allowlist": {
+            "fixture_writer": ("fixture_writers",),
+        },
         "external_services": ("fixture_external_writer",),
         "controller_service": "fixture_controller",
         "offline_service": "fixture_offline_client",

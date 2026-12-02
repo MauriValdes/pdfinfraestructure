@@ -18,6 +18,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
+from types import MappingProxyType
 from typing import Protocol, Sequence
 
 
@@ -71,6 +72,7 @@ class IsolationTarget:
     offline_network: str
     external_network: str
     writer_services: tuple[str, ...]
+    writer_network_allowlist: Mapping[str, tuple[str, ...]]
     external_services: tuple[str, ...]
     controller_service: str
     offline_service: str
@@ -81,6 +83,16 @@ class IsolationTarget:
     operation_timeout_seconds: float = 15.0
 
     def __post_init__(self) -> None:
+        allowlist = self.writer_network_allowlist
+        if not isinstance(allowlist, Mapping):
+            raise ValueError("writer network allowlist must explicitly cover every writer exactly")
+        if set(allowlist) != set(self.writer_services):
+            raise ValueError("writer network allowlist must explicitly cover every writer exactly")
+        for service, networks in allowlist.items():
+            if not isinstance(networks, (tuple, list)) or any(
+                not isinstance(network, str) or not network for network in networks
+            ):
+                raise ValueError(f"writer network allowlist for {service} must be explicit")
         for name in (
             "project",
             "mongo_service",
@@ -92,6 +104,11 @@ class IsolationTarget:
             self.controller_service,
             self.offline_service,
             *self.writer_services,
+            *(
+                network
+                for networks in self.writer_network_allowlist.values()
+                for network in networks
+            ),
             *self.external_services,
             *self.persistent_probe_services,
             *self.compose_profiles,
@@ -112,6 +129,25 @@ class IsolationTarget:
             raise ValueError("service inventories must be disjoint")
         if set(self.persistent_probe_services) != set(self.writer_services):
             raise ValueError("every writer must have an established-session probe")
+        normalized_allowlist: dict[str, tuple[str, ...]] = {}
+        forbidden_writer_networks = {
+            self.controller_network,
+            self.offline_network,
+            self.external_network,
+        }
+        for service in self.writer_services:
+            configured = allowlist[service]
+            networks = tuple(configured)
+            if (
+                not networks
+                or len(networks) != len(set(networks))
+                or self.writer_network not in networks
+                or forbidden_writer_networks.intersection(networks)
+            ):
+                raise ValueError(
+                    f"writer network allowlist for {service} is incomplete or unsafe"
+                )
+            normalized_allowlist[service] = networks
         networks = (
             self.writer_network,
             self.controller_network,
@@ -143,6 +179,9 @@ class IsolationTarget:
             raise ValueError("Compose file must exist")
         object.__setattr__(self, "project_directory", project_directory)
         object.__setattr__(self, "compose_file", compose_file)
+        object.__setattr__(
+            self, "writer_network_allowlist", MappingProxyType(normalized_allowlist)
+        )
 
 
 def build_isolation_target(
@@ -213,6 +252,18 @@ def build_isolation_target(
         ):
             raise ValueError(f"{name} must be an explicit sequence of strings")
 
+    writer_network_allowlist = config["writer_network_allowlist"]
+    if (
+        not isinstance(writer_network_allowlist, Mapping)
+        or set(writer_network_allowlist) != set(config["writer_services"])
+    ):
+        raise ValueError("writer network allowlist must explicitly cover every writer exactly")
+    for service, names in writer_network_allowlist.items():
+        if not isinstance(names, (tuple, list)) or any(
+            not isinstance(network, str) or not network for network in names
+        ):
+            raise ValueError(f"writer network allowlist for {service} must be explicit")
+
     def resource_names(value: object, name: str) -> set[str]:
         if not isinstance(value, (set, frozenset, tuple, list)):
             raise ValueError(f"Compose inventory {name} must be an explicit collection")
@@ -239,6 +290,11 @@ def build_isolation_target(
         config["controller_network"],
         config["offline_network"],
         config["external_network"],
+        *(
+            network
+            for names in writer_network_allowlist.values()
+            for network in names
+        ),
     }
     if not required_services.issubset(services):
         raise ValueError(
@@ -466,6 +522,11 @@ class MongoNetworkIsolationAdapter:
             self.target.controller_network,
             self.target.offline_network,
             self.target.external_network,
+            *(
+                network
+                for allowed in self.target.writer_network_allowlist.values()
+                for network in allowed
+            ),
         )
         networks = {}
         for network in network_names:
@@ -514,6 +575,8 @@ class MongoNetworkIsolationAdapter:
                 f"expected {sorted(expected_docker_networks)}, got {sorted(actual_mongo_networks)}"
             )
         port_bindings = mongo.get("NetworkSettings", {}).get("Ports") or {}
+        if "27017/tcp" not in port_bindings:
+            raise IsolationError("MongoDB endpoint does not expose the expected 27017/tcp port")
         if any(bindings for bindings in port_bindings.values()):
             raise IsolationError("MongoDB has a host-published port")
 
@@ -563,7 +626,10 @@ class MongoNetworkIsolationAdapter:
             **{
                 # Inspect preserves configured network attachments after stop;
                 # active endpoint membership is validated separately above.
-                service: {f"{target.project}_{target.writer_network}"}
+                service: {
+                    f"{target.project}_{network}"
+                    for network in target.writer_network_allowlist[service]
+                }
                 for service in target.writer_services
             },
             **{
@@ -591,6 +657,17 @@ class MongoNetworkIsolationAdapter:
                 raise IsolationError(f"required service {service} is not running")
             if service == target.offline_service and stage == "offline" and status != "running":
                 raise IsolationError("offline probe service is not running")
+
+        for service in target.writer_services:
+            container = snapshot.containers[service]
+            container_id = container["Id"]
+            running = container.get("State", {}).get("Status") == "running"
+            for network_name in target.writer_network_allowlist[service]:
+                members = snapshot.networks[network_name].get("Containers") or {}
+                if (container_id in members) is not running:
+                    raise IsolationError(
+                        f"writer {service} membership on allowed network {network_name} is inconsistent"
+                    )
 
         db_mounts = [
             mount for mount in mongo.get("Mounts", [])
@@ -998,6 +1075,7 @@ class MongoNetworkIsolationAdapter:
             self.target.offline_network
         ):
             raise IsolationError("MongoDB offline IP changed after recovery")
+        mongo_endpoint = self._mongo_endpoint(snapshot)
         return Evidence(
             "validate_window", True, False, {
                 "operation": operation,
@@ -1006,10 +1084,79 @@ class MongoNetworkIsolationAdapter:
                 "resource_identities_valid": True,
                 "topology_valid": True,
                 "mongo_ip_current": True,
+                "mongo_endpoint": mongo_endpoint,
                 "writers_absent": True,
                 "restart_policies_disabled": True,
             }
         )
+
+    def _mongo_endpoint(self, snapshot: _Snapshot) -> dict[str, object]:
+        """Return public endpoint metadata bound to the verified offline snapshot."""
+        target = self.target
+        mongo = snapshot.containers[target.mongo_service]
+        container_id = mongo.get("Id")
+        if (
+            not isinstance(container_id, str)
+            or not _CONTAINER_ID.fullmatch(container_id)
+            or self._resource_ids.get(target.mongo_service) != container_id
+        ):
+            raise IsolationError("MongoDB endpoint container identity is unverified")
+
+        network_name = f"{target.project}_{target.offline_network}"
+        network = snapshot.networks[target.offline_network]
+        network_id = network.get("Id")
+        if (
+            network.get("Name") != network_name
+            or not isinstance(network_id, str)
+            or self._network_ids.get(target.offline_network) != network_id
+        ):
+            raise IsolationError("MongoDB endpoint offline network identity is unverified")
+
+        mongo_network = (
+            mongo.get("NetworkSettings", {}).get("Networks", {}).get(network_name)
+        )
+        address = mongo_network.get("IPAddress") if isinstance(mongo_network, dict) else None
+        try:
+            host = str(ipaddress.ip_address(address))
+        except (TypeError, ValueError) as error:
+            raise IsolationError("MongoDB endpoint offline IP is invalid") from error
+        if (
+            host != snapshot.mongo_ips.get(target.offline_network)
+            or host != self._mongo_ips.get(target.offline_network)
+        ):
+            raise IsolationError("MongoDB endpoint IP is not bound to the verified offline address")
+
+        ports = mongo.get("NetworkSettings", {}).get("Ports")
+        if (
+            not isinstance(ports, dict)
+            or "27017/tcp" not in ports
+            or ports["27017/tcp"] not in (None, [])
+        ):
+            raise IsolationError("MongoDB endpoint 27017/tcp is missing or host-published")
+
+        volume = snapshot.volume
+        volume_name = f"{target.project}_{target.mongo_volume}"
+        if (
+            volume.get("Name") != volume_name
+            or self._volume_identity is None
+            or self._volume_fingerprint(volume) != self._volume_identity
+            or not isinstance(volume.get("Driver"), str)
+            or not isinstance(volume.get("Scope"), str)
+        ):
+            raise IsolationError("MongoDB endpoint volume identity is unverified")
+
+        return {
+            "host": host,
+            "port": 27017,
+            "container_id": container_id,
+            "project": target.project,
+            "network": target.offline_network,
+            "network_name": network_name,
+            "network_id": network_id,
+            "volume": volume_name,
+            "volume_driver": volume["Driver"],
+            "volume_scope": volume["Scope"],
+        }
 
     @staticmethod
     def _volume_fingerprint(volume: dict) -> tuple:
@@ -1105,11 +1252,20 @@ class MongoNetworkIsolationAdapter:
         self._ensure_unblocked()
         if self._stage != "offline":
             raise IsolationError("offline probe requires the exclusive offline network stage")
+        validated_before = await self.validate_window(operation="assert_active")
+        verified_endpoint = validated_before.details["mongo_endpoint"]
         snapshot = await self._snapshot()
         self._validate_snapshot(snapshot, "offline")
-        offline_ip = self._mongo_ips.get(self.target.offline_network)
-        if not offline_ip:
-            raise IsolationError("the active offline MongoDB IP was not captured")
+        if (
+            self._window_fingerprint(snapshot) != self._window_identity
+            or self._mongo_ips.get(self.target.offline_network)
+            != snapshot.mongo_ips.get(self.target.offline_network)
+        ):
+            raise IsolationError("MongoDB endpoint topology or IP changed before probing")
+        offline_endpoint = self._mongo_endpoint(snapshot)
+        if offline_endpoint != verified_endpoint:
+            raise IsolationError("MongoDB endpoint identity changed before probing")
+        offline_ip = offline_endpoint["host"]
         hostname = await self._require_probe(
             self.target.offline_service,
             "ping",
@@ -1123,6 +1279,9 @@ class MongoNetworkIsolationAdapter:
             expected="connected",
             host=offline_ip,
         )
+        validated_after = await self.validate_window(operation="assert_active")
+        if validated_after.details["mongo_endpoint"] != offline_endpoint:
+            raise IsolationError("MongoDB endpoint identity changed during connectivity probes")
         return Evidence(
             "probe_offline_allowed",
             True,
@@ -1132,6 +1291,7 @@ class MongoNetworkIsolationAdapter:
                 "hostname_probe": hostname,
                 "direct_ip_probe": direct,
                 "mongo_ip": offline_ip,
+                "mongo_endpoint": offline_endpoint,
             },
         )
 

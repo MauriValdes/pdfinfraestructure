@@ -185,6 +185,10 @@ def _lab_adapter(project: str, env: dict[str, str]) -> MongoNetworkIsolationAdap
         offline_network="offline",
         external_network="external",
         writer_services=("writer", "restart_probe"),
+        writer_network_allowlist={
+            "writer": ("writers",),
+            "restart_probe": ("writers",),
+        },
         external_services=("external",),
         controller_service="controller",
         offline_service="offline",

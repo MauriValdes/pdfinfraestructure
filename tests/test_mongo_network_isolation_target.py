@@ -23,6 +23,9 @@ def target_config(project_directory: Path, compose_file: Path, project="fixture-
         "offline_network": "fixture_offline",
         "external_network": "fixture_external",
         "writer_services": ("fixture_writer",),
+        "writer_network_allowlist": {
+            "fixture_writer": ("fixture_writers",),
+        },
         "external_services": ("fixture_external_writer",),
         "controller_service": "fixture_controller",
         "offline_service": "fixture_offline_client",
@@ -47,8 +50,9 @@ def compose_inventory(project, project_directory, compose_file):
             "fixture_offline_client",
         },
         "networks": {
-            "fixture_writers",
-            "fixture_control",
+        "fixture_writers",
+        "fixture_app",
+        "fixture_control",
             "fixture_offline",
             "fixture_external",
         },
@@ -114,6 +118,7 @@ def test_explicit_target_is_bound_to_selected_compose_project_and_adapter(tmp_pa
         "offline_network",
         "external_network",
         "writer_services",
+        "writer_network_allowlist",
         "external_services",
         "controller_service",
         "offline_service",
@@ -206,6 +211,49 @@ def test_incomplete_compose_inventory_fails_closed(tmp_path):
 
     with pytest.raises((KeyError, TypeError, ValueError)):
         build_target(target_config(tmp_path, compose_file), inventory)
+
+
+def test_target_accepts_only_explicit_per_writer_network_allowlists(tmp_path):
+    compose_file = tmp_path / "compose.yml"
+    compose_file.write_text("services: {}\n", encoding="utf-8")
+    config = target_config(tmp_path, compose_file)
+    config["writer_network_allowlist"] = {
+        "fixture_writer": ("fixture_writers", "fixture_app"),
+    }
+
+    target = build_target(
+        config, compose_inventory("fixture-project", tmp_path, compose_file)
+    )
+
+    assert dict(target.writer_network_allowlist) == {
+        "fixture_writer": ("fixture_writers", "fixture_app")
+    }
+
+
+@pytest.mark.parametrize(
+    "allowlist",
+    [
+        {},
+        {"fixture_writer": ("fixture_writers", "unlisted_network")},
+        {
+            "fixture_writer": ("fixture_writers",),
+            "unlisted_writer": ("fixture_writers",),
+        },
+        {"fixture_writer": ("fixture_writers", "fixture_offline")},
+    ],
+)
+def test_target_rejects_incomplete_or_unsafe_writer_network_allowlists(
+    tmp_path, allowlist
+):
+    compose_file = tmp_path / "compose.yml"
+    compose_file.write_text("services: {}\n", encoding="utf-8")
+    config = target_config(tmp_path, compose_file)
+    config["writer_network_allowlist"] = allowlist
+
+    with pytest.raises((KeyError, TypeError, ValueError)):
+        build_target(
+            config, compose_inventory("fixture-project", tmp_path, compose_file)
+        )
 
 
 def test_unavailable_compose_file_fails_closed_before_adapter_construction(tmp_path):
