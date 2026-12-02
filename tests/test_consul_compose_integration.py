@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import re
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -11,6 +12,7 @@ COMPOSE_FILE = REPOSITORY_ROOT / "docker-compose.integration.yml"
 ENV_EXAMPLE = REPOSITORY_ROOT / ".env.example"
 GITIGNORE = REPOSITORY_ROOT / ".gitignore"
 SERVER_CONFIG = REPOSITORY_ROOT / "consul" / "server.hcl"
+CERT_GENERATOR = REPOSITORY_ROOT / "scripts" / "generate_consul_certs.py"
 TLS_FILES = ("ca.pem", "consul.pem", "consul-key.pem")
 BASE_SERVICES = {
     "traefik-public",
@@ -194,12 +196,33 @@ def test_consul_network_is_private_and_connects_only_authorized_components():
 def test_consul_healthcheck_uses_https_and_the_configured_ca_without_admin_token():
     consul = _service_block("consul")
     healthcheck = _property_block(consul, "healthcheck")
+    flattened_healthcheck = " ".join(healthcheck.split())
 
     assert healthcheck, "Consul must have a healthcheck"
-    assert "https://" in healthcheck
-    assert "/v1/status/leader" in healthcheck
-    assert "/consul/tls/ca.pem" in healthcheck
+    assert "curl" in flattened_healthcheck
+    assert "--fail" in flattened_healthcheck
+    assert "--cacert /consul/tls/ca.pem" in flattened_healthcheck
+    assert "https://consul:8501/v1/status/leader" in flattened_healthcheck
+    assert "/v1/status/leader" in flattened_healthcheck
+    assert "--max-time 4" in flattened_healthcheck
+    assert 'leader="$$(curl' in flattened_healthcheck
+    assert '[ -n "$$leader" ]' in flattened_healthcheck
+    assert '[ "$$leader" != \'""\' ]' in flattened_healthcheck
+    assert re.search(r"(?m)^\s{6}timeout:\s*5s\s*$", healthcheck)
     assert not re.search(r"(?i)(?:global-management|admin[_-]?token|bootstrap[_-]?token)", healthcheck)
+
+
+def test_consul_healthcheck_hostname_matches_the_generated_certificate_san():
+    healthcheck = _property_block(_service_block("consul"), "healthcheck")
+    healthcheck_url = re.search(r"https://[A-Za-z0-9.-]+(?::\d+)?", healthcheck)
+    generator = CERT_GENERATOR.read_text(encoding="utf-8")
+    certificate_san = re.search(
+        r"subjectAltName=DNS:([A-Za-z0-9.-]+)", generator
+    )
+
+    assert healthcheck_url is not None
+    assert certificate_san is not None
+    assert urlsplit(healthcheck_url.group()).hostname == certificate_san.group(1)
 
 
 def test_ms2_runtime_configuration_matches_its_existing_consul_settings():

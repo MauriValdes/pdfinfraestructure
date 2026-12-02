@@ -62,8 +62,10 @@ services:
       test:
         - CMD-SHELL
         - >-
-          wget --ca-certificate=/consul/tls/ca.pem -qO-
-          https://127.0.0.1:8501/v1/status/leader | grep -q .
+          leader="$$(curl --fail --silent --show-error --cacert
+          /consul/tls/ca.pem --max-time 4
+          https://consul:8501/v1/status/leader)" &&
+          [ -n "$$leader" ] && [ "$$leader" != '""' ]
       interval: 10s
       timeout: 5s
       retries: 5

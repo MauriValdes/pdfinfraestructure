@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import uuid
 
 import certifi
 import httpx
@@ -187,6 +188,33 @@ def test_bootstrap_secret_is_persisted_restrictively_before_http_request(
     assert requests[0].url.path == "/v1/acl/bootstrap"
     assert requests[0].url.scheme == "https"
     assert credential.secret_id == credential_file.read_text(encoding="utf-8").strip()
+
+
+def test_bootstrap_secret_is_a_canonical_uuid(tmp_path: Path, monkeypatch):
+    credential_file = tmp_path / "consul-admin.secret"
+    requests = []
+
+    def successful_bootstrap(request):
+        requests.append(request)
+        secret_id = json.loads(request.content)["BootstrapSecret"]
+        try:
+            parsed_secret_id = uuid.UUID(secret_id)
+        except (ValueError, TypeError, AttributeError):
+            pytest.fail("BootstrapSecret must be a canonical UUID")
+        assert str(parsed_secret_id) == secret_id
+        return httpx.Response(200, json=_admin_response(secret_id))
+
+    bootstrapper, _, _ = _make_bootstrapper(
+        monkeypatch,
+        credential_file,
+        httpx.MockTransport(successful_bootstrap),
+    )
+    try:
+        bootstrapper.ensure_bootstrapped()
+    finally:
+        bootstrapper.close()
+
+    assert len(requests) == 1
 
 
 def test_persistence_failure_cleans_staged_file_and_never_requests_bootstrap(

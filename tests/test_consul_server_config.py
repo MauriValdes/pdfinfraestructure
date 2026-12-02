@@ -176,6 +176,7 @@ def test_consul_acl_is_enabled_and_defaults_to_deny():
 
     assert acl.get("enabled", "").lower() == "true"
     assert acl.get("default_policy", "").lower() == "deny"
+    assert acl.get("enable_token_persistence", "").lower() == "true"
 
 
 def test_consul_configuration_contains_no_hardcoded_acl_tokens():
@@ -191,7 +192,11 @@ def test_consul_configuration_contains_no_hardcoded_acl_tokens():
 
     assert not re.search(r"\btokens\s*\{", source)
     assert not any(
-        key.lower() in credential_fields or "token" in key.lower()
+        key.lower() in credential_fields
+        or (
+            "token" in key.lower()
+            and key.lower() != "enable_token_persistence"
+        )
         for key in assignments
     )
 

@@ -6,8 +6,8 @@ from dataclasses import dataclass, field
 import math
 import os
 from pathlib import Path
-import secrets
 import tempfile
+import uuid
 
 import httpx
 
@@ -100,7 +100,7 @@ class ConsulACLBootstrapper:
                 "operator intervention is required"
             ) from None
 
-        candidate = secrets.token_urlsafe(32)
+        candidate = str(uuid.uuid4())
         self._persist_credential(candidate)
 
         try:
