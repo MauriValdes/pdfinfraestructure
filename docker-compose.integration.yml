@@ -157,6 +157,7 @@ services:
   # 3. MS3 — orquestador del flujo síncrono
   # ---------------------------------------------------------------------------
   crud-service:
+    image: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}-crud-service
     build:
       context: ../pdfcrudservice
       dockerfile: Dockerfile
@@ -203,6 +204,30 @@ services:
         reservations:
           cpus: '0.5'
           memory: 128M
+
+  # ---------------------------------------------------------------------------
+  # MS3 maintenance online — opt-in, Mongo-only, no HTTP/worker integrations
+  # ---------------------------------------------------------------------------
+  maintenance:
+    image: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}-crud-service
+    build:
+      context: ../pdfcrudservice
+      dockerfile: Dockerfile
+    profiles: ["maintenance"]
+    command: ["uv", "run", "--no-sync", "python", "-m", "src.maintenance.entrypoint"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      MONGO_URL: "${MONGO_URL_DOCKER:?Defina MONGO_URL_DOCKER en el archivo .env}"
+      MONGO_DB_DEV: ${MONGO_DB_DEV:-pdf_database_dev}
+      MONGO_COLLECTION: ${MONGO_COLLECTION:-processed_pdfs}
+      MAINTENANCE_ENABLED: ${MAINTENANCE_ENABLED:-false}
+      MAINTENANCE_BATCH_SIZE: ${MAINTENANCE_BATCH_SIZE:-100}
+      MAINTENANCE_POLL_INTERVAL_SECONDS: ${MAINTENANCE_POLL_INTERVAL_SECONDS:-60}
+      MAINTENANCE_OPERATION_TIMEOUT_SECONDS: ${MAINTENANCE_OPERATION_TIMEOUT_SECONDS:-30}
+    networks:
+      - db_net
 
   # ---------------------------------------------------------------------------
   # 4. MS1 — único servicio de aplicación alcanzable desde Traefik público
