@@ -154,7 +154,7 @@ services:
       - "traefik.enable=true"
       - "proxy.scope=integration-public"
       - "traefik.docker.network=${COMPOSE_PROJECT_NAME:-pdf-async-processing}_integration_public"
-      - "traefik.http.routers.async-ms1.rule=PathPrefix(`/`)"
+      - "traefik.http.routers.async-ms1.rule=PathPrefix(`/`) && !PathPrefix(`/admin`)"
       - "traefik.http.routers.async-ms1.entrypoints=web"
       - "traefik.http.services.async-ms1.loadbalancer.server.port=8000"
 

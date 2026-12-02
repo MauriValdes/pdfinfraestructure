@@ -261,7 +261,7 @@ services:
       - "traefik.enable=true"
       - "proxy.scope=public"
       - "traefik.docker.network=${COMPOSE_PROJECT_NAME:-pdfinfraestructure}_proxy_public"
-      - "traefik.http.routers.ms1-public.rule=PathPrefix(`/`)"
+      - "traefik.http.routers.ms1-public.rule=PathPrefix(`/`) && !PathPrefix(`/admin`)"
       - "traefik.http.routers.ms1-public.entrypoints=web"
       - "traefik.http.routers.ms1-public.service=ms1"
       - "traefik.http.services.ms1.loadbalancer.server.port=8000"
