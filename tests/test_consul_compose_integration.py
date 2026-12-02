@@ -16,6 +16,9 @@ CERT_GENERATOR = REPOSITORY_ROOT / "scripts" / "generate_consul_certs.py"
 TRAEFIK_CATALOG_POLICY = (
     REPOSITORY_ROOT / "consul" / "policies" / "traefik-catalog-read.hcl"
 )
+TRAEFIK_FALLBACK_CONFIG = (
+    REPOSITORY_ROOT / "traefik" / "internal-fallback.yml"
+)
 TLS_FILES = ("ca.pem", "consul.pem", "consul-key.pem")
 BASE_SERVICES = {
     "traefik-public",
@@ -386,3 +389,37 @@ def test_public_traefik_keeps_its_docker_provider_contract():
     assert "127.0.0.1:${TRAEFIK_PUBLIC_HOST_PORT:-8080}:80" in _list_values(
         _service_block("traefik-public"), "ports"
     )
+
+
+def test_internal_traefik_loads_the_file_provider_for_fallback():
+    internal = _service_block("traefik-internal")
+    command = _command_values("traefik-internal")
+    mounts = _list_values(internal, "volumes")
+
+    assert (
+        "--providers.file.filename=/etc/traefik/dynamic/internal-fallback.yml"
+        in command
+    )
+    assert (
+        "./traefik/internal-fallback.yml:"
+        "/etc/traefik/dynamic/internal-fallback.yml:ro"
+    ) in mounts
+    assert TRAEFIK_FALLBACK_CONFIG.is_file()
+
+
+def test_file_fallback_is_contract_scoped_empty_and_has_no_retry_middleware():
+    config = TRAEFIK_FALLBACK_CONFIG.read_text(encoding="utf-8")
+
+    assert re.search(
+        r"(?m)^\s+rule:\s*Host\(`traefik-internal`\)\s*&&\s*Method\(`POST`\)"
+        r"\s*&&\s*Path\(`/extract`\)\s*$",
+        config,
+    )
+    assert re.search(r"(?m)^\s+entryPoints:\s*\[internal\]\s*$", config)
+    assert re.search(r"(?m)^\s+priority:\s*1\s*$", config)
+    assert re.search(r"(?m)^\s+service:\s*extract-empty\s*$", config)
+    assert re.search(
+        r"(?ms)^\s{4}extract-empty:\s*\n\s+loadBalancer:\s*\n\s+servers:\s*\[\s*\]\s*$",
+        config,
+    )
+    assert not re.search(r"(?i)\bretry\b", config)

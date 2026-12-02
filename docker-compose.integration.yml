@@ -42,12 +42,14 @@ services:
       - "--providers.consulcatalog.exposedbydefault=false"
       - "--providers.consulcatalog.strictchecks=passing"
       - "--providers.consulcatalog.defaultRule=Host(`traefik-internal`) && Method(`POST`) && Path(`/extract`)"
+      - "--providers.file.filename=/etc/traefik/dynamic/internal-fallback.yml"
       - "--entrypoints.internal.address=:8080"
       - "--api=false"
     environment:
       CONSUL_HTTP_TOKEN: ${CONSUL_TRAEFIK_TOKEN:?Set CONSUL_TRAEFIK_TOKEN}
     volumes:
       - ${CONSUL_TLS_HOST_DIR}/ca.pem:/consul/tls/ca.pem:ro
+      - ./traefik/internal-fallback.yml:/etc/traefik/dynamic/internal-fallback.yml:ro
     networks:
       - proxy_internal
       - integration_ms2

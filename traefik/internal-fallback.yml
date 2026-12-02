@@ -1,0 +1,11 @@
+http:
+  routers:
+    extract-fallback:
+      rule: Host(`traefik-internal`) && Method(`POST`) && Path(`/extract`)
+      entryPoints: [internal]
+      priority: 1
+      service: extract-empty
+  services:
+    extract-empty:
+      loadBalancer:
+        servers: []
