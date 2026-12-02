@@ -15,7 +15,8 @@ import os
 import re
 import secrets
 import time
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Protocol, Sequence
 
@@ -142,6 +143,119 @@ class IsolationTarget:
             raise ValueError("Compose file must exist")
         object.__setattr__(self, "project_directory", project_directory)
         object.__setattr__(self, "compose_file", compose_file)
+
+
+def build_isolation_target(
+    config: Mapping[str, object],
+    *,
+    compose_inventory: Mapping[str, object],
+) -> IsolationTarget:
+    """Build a target only when explicit configuration matches a static Compose inventory.
+
+    The inventory is configuration metadata, not runtime evidence. The adapter
+    must still inspect Docker resources and verify effective isolation before
+    any operation.
+    """
+    if not isinstance(config, Mapping):
+        raise ValueError("isolation target configuration must be a mapping")
+    target_fields = frozenset(field.name for field in fields(IsolationTarget))
+    if set(config) != target_fields:
+        missing = sorted(target_fields - set(config))
+        unexpected = sorted(set(config) - target_fields)
+        raise ValueError(
+            f"isolation target configuration must be complete and unambiguous "
+            f"(missing={missing}, unexpected={unexpected})"
+        )
+
+    inventory_fields = {
+        "project",
+        "project_directory",
+        "compose_file",
+        "services",
+        "networks",
+        "volumes",
+    }
+    if not isinstance(compose_inventory, Mapping) or set(compose_inventory) != inventory_fields:
+        raise ValueError("Compose inventory must explicitly identify project, paths, and resources")
+
+    def absolute_path(value: object, name: str) -> Path:
+        if not isinstance(value, (str, os.PathLike)):
+            raise ValueError(f"{name} must be an explicit absolute path")
+        path = Path(value)
+        if not path.is_absolute():
+            raise ValueError(f"{name} must be an explicit absolute path")
+        return path.resolve()
+
+    project_directory = absolute_path(config["project_directory"], "project_directory")
+    compose_file = absolute_path(config["compose_file"], "compose_file")
+    if not project_directory.is_dir():
+        raise ValueError("Compose project directory must exist")
+    if compose_inventory["project"] != config["project"]:
+        raise ValueError("Compose inventory project does not match selected project")
+    if absolute_path(
+        compose_inventory["project_directory"], "inventory project_directory"
+    ) != project_directory:
+        raise ValueError("Compose inventory project directory does not match selected directory")
+    if absolute_path(compose_inventory["compose_file"], "inventory compose_file") != compose_file:
+        raise ValueError("Compose inventory file does not match selected Compose file")
+
+    for name in (
+        "writer_services",
+        "external_services",
+        "probe_command",
+        "persistent_probe_services",
+        "mongo_auxiliary_volume_mounts",
+        "compose_profiles",
+    ):
+        value = config[name]
+        if not isinstance(value, (tuple, list)) or any(
+            not isinstance(item, str) for item in value
+        ):
+            raise ValueError(f"{name} must be an explicit sequence of strings")
+
+    def resource_names(value: object, name: str) -> set[str]:
+        if not isinstance(value, (set, frozenset, tuple, list)):
+            raise ValueError(f"Compose inventory {name} must be an explicit collection")
+        names = list(value)
+        if not names or any(not isinstance(item, str) or not item for item in names):
+            raise ValueError(f"Compose inventory {name} must contain explicit names")
+        if len(names) != len(set(names)):
+            raise ValueError(f"Compose inventory {name} contains duplicate names")
+        return set(names)
+
+    services = resource_names(compose_inventory["services"], "services")
+    networks = resource_names(compose_inventory["networks"], "networks")
+    volumes = resource_names(compose_inventory["volumes"], "volumes")
+
+    required_services = {
+        config["mongo_service"],
+        config["controller_service"],
+        config["offline_service"],
+        *config["writer_services"],
+        *config["external_services"],
+    }
+    required_networks = {
+        config["writer_network"],
+        config["controller_network"],
+        config["offline_network"],
+        config["external_network"],
+    }
+    if not required_services.issubset(services):
+        raise ValueError(
+            f"target services are absent from selected Compose inventory: "
+            f"{sorted(required_services - services)}"
+        )
+    if not required_networks.issubset(networks):
+        raise ValueError(
+            f"target networks are absent from selected Compose inventory: "
+            f"{sorted(required_networks - networks)}"
+        )
+    if config["mongo_volume"] not in volumes:
+        raise ValueError("Mongo volume is absent from selected Compose inventory")
+
+    # IsolationTarget owns identifier, disjointness, probe, timeout and path
+    # invariants; this function only binds its explicit declaration to inventory.
+    return IsolationTarget(**dict(config))
 
 
 class DockerCommandRunner:
