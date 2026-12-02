@@ -12,6 +12,7 @@
 # Este archivo NO depende de los Compose individuales de cada repositorio.
 # Traefik público e interno son infraestructura exclusiva de este Compose.
 # =============================================================================
+name: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}
 
 services:
   traefik-public:
@@ -20,7 +21,7 @@ services:
     command:
       - "--providers.docker=true"
       - "--providers.docker.exposedbydefault=false"
-      - "--providers.docker.constraints=Label(`proxy.scope`,`public`)"
+      - "--providers.docker.constraints=Label(`proxy.scope`,`public`) && Label(`com.docker.compose.project`,`${COMPOSE_PROJECT_NAME:-pdfinfraestructure}`)"
       - "--entrypoints.web.address=:80"
       - "--api=false"
     ports:
@@ -87,7 +88,6 @@ services:
   # ---------------------------------------------------------------------------
   db:
     image: mongo:8.0
-    container_name: integracion_mongo_db
     restart: unless-stopped
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME}
@@ -235,7 +235,7 @@ services:
     labels:
       - "traefik.enable=true"
       - "proxy.scope=public"
-      - "traefik.docker.network=proxy_public"
+      - "traefik.docker.network=${COMPOSE_PROJECT_NAME:-pdfinfraestructure}_proxy_public"
       - "traefik.http.routers.ms1-public.rule=PathPrefix(`/`)"
       - "traefik.http.routers.ms1-public.entrypoints=web"
       - "traefik.http.routers.ms1-public.service=ms1"
@@ -254,21 +254,16 @@ services:
 # -----------------------------------------------------------------------------
 networks:
   proxy_public:
-    name: proxy_public
     driver: bridge
   app_net:
-    name: app_net
     driver: bridge
   proxy_internal:
-    name: proxy_internal
     driver: bridge
     internal: true
   integration_ms2:
-    name: integration_ms2
     driver: bridge
     internal: true
   db_net:
-    name: db_net
     driver: bridge
     internal: true
 
@@ -277,6 +272,6 @@ networks:
 # -----------------------------------------------------------------------------
 volumes:
   mongo_data:
-    name: pdfinfraestructure_mongo_data
+    name: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}_mongo_data
   consul_data:
-    name: pdfinfraestructure_consul_data
+    name: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}_consul_data

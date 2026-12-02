@@ -383,7 +383,11 @@ def test_public_traefik_keeps_its_docker_provider_contract():
 
     assert "--providers.docker=true" in public_command
     assert "--providers.docker.exposedbydefault=false" in public_command
-    assert "--providers.docker.constraints=Label(`proxy.scope`,`public`)" in public_command
+    assert (
+        "--providers.docker.constraints=Label(`proxy.scope`,`public`) && "
+        "Label(`com.docker.compose.project`,"
+        "`${COMPOSE_PROJECT_NAME:-pdfinfraestructure}`)"
+    ) in public_command
     assert "--entrypoints.web.address=:80" in public_command
     assert "--api=false" in public_command
     assert "127.0.0.1:${TRAEFIK_PUBLIC_HOST_PORT:-8080}:80" in _list_values(

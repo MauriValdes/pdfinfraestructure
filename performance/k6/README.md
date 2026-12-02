@@ -128,7 +128,7 @@ los scripts actuales.
 
 ## Diferencia: MS2 directo vs integración completa
 
-- **MS2 individual:** ejecutar k6/curl en un contenedor temporal conectado a `proxy_internal`
+- **MS2 individual:** ejecutar k6/curl en un contenedor temporal conectado a la red Docker efectiva `${COMPOSE_PROJECT_NAME:-pdfinfraestructure}_proxy_internal` (el nombre lógico `proxy_internal` recibe prefijo de proyecto)
   y llamar a `http://traefik-internal:8080/extract`. No publicar MS2 ni crear una ruta pública.
 - **Integración completa:** `POST http://localhost:8080/documents/` (MS1 → MS3 → MS2,
   con persistencia en MongoDB). Los scripts de esta carpeta prueban la integración
@@ -138,13 +138,13 @@ Ejemplo Bash para ejecutar el benchmark aislado de MS2 desde `pdfinfraestructure
 una vez que el stack esté iniciado y la imagen k6 esté disponible localmente:
 
 ```bash
-docker run --rm --network proxy_internal \
+docker run --rm --network "${COMPOSE_PROJECT_NAME:-pdfinfraestructure}_proxy_internal" \
   --mount type=bind,source="$PWD",target=/workspace,readonly \
   --workdir /workspace/performance/k6/ms2 \
   grafana/k6 run -e BASE_URL=http://traefik-internal:8080 ms2_official_spike.js
 ```
 
-Este contenedor temporal solo participa en `proxy_internal`; no publica puertos.
+Este contenedor temporal solo participa en la red interna del proyecto; no publica puertos.
 El benchmark integrado debe ejecutarse desde el host contra `localhost:8080`.
 
 ## Métricas recogidas por k6

@@ -1,4 +1,4 @@
-name: pdf-async-processing
+name: ${COMPOSE_PROJECT_NAME:-pdf-async-processing}
 
 services:
   db:
@@ -40,7 +40,7 @@ services:
       - "traefik.enable=true"
       - "traefik.docker.allownonrunning=true"
       - "proxy.scope=integration-internal"
-      - "traefik.docker.network=pdf-async-processing_integration_ms2"
+      - "traefik.docker.network=${COMPOSE_PROJECT_NAME:-pdf-async-processing}_integration_ms2"
       - "traefik.http.routers.async-ms2.rule=PathPrefix(`/`)"
       - "traefik.http.routers.async-ms2.entrypoints=internal"
       - "traefik.http.services.async-ms2.loadbalancer.server.port=8000"
@@ -101,7 +101,7 @@ services:
     command:
       - "--providers.docker=true"
       - "--providers.docker.exposedbydefault=false"
-      - "--providers.docker.constraints=Label(`proxy.scope`,`integration-internal`)"
+      - "--providers.docker.constraints=Label(`proxy.scope`,`integration-internal`) && Label(`com.docker.compose.project`,`${COMPOSE_PROJECT_NAME:-pdf-async-processing}`)"
       - "--entrypoints.internal.address=:8080"
       - "--api=false"
     volumes:
@@ -115,7 +115,7 @@ services:
     command:
       - "--providers.docker=true"
       - "--providers.docker.exposedbydefault=false"
-      - "--providers.docker.constraints=Label(`proxy.scope`,`integration-public`)"
+      - "--providers.docker.constraints=Label(`proxy.scope`,`integration-public`) && Label(`com.docker.compose.project`,`${COMPOSE_PROJECT_NAME:-pdf-async-processing}`)"
       - "--entrypoints.web.address=:80"
       - "--api=false"
     ports:
@@ -153,7 +153,7 @@ services:
     labels:
       - "traefik.enable=true"
       - "proxy.scope=integration-public"
-      - "traefik.docker.network=pdf-async-processing_integration_public"
+      - "traefik.docker.network=${COMPOSE_PROJECT_NAME:-pdf-async-processing}_integration_public"
       - "traefik.http.routers.async-ms1.rule=PathPrefix(`/`)"
       - "traefik.http.routers.async-ms1.entrypoints=web"
       - "traefik.http.services.async-ms1.loadbalancer.server.port=8000"
