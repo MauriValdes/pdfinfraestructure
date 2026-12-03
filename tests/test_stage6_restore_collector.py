@@ -394,6 +394,10 @@ def test_build_b52_operations_binds_restore_to_the_isolated_target_compose(
         "STAGE6_VALIDATION_URI=mongodb://pdf_mongo_restore_validation:local2@mongo:27017/stage6_restore?authSource=stage6_restore\n",
         encoding="utf-8",
     )
+    (state / "source.env").write_text(
+        "STAGE6_INSPECTOR_URI=mongodb://pdf_mongo_inspector:local3@mongo:27017/admin?authSource=admin\n",
+        encoding="utf-8",
+    )
     calls = []
     restore_kwargs = {}
     target = object()
@@ -429,6 +433,7 @@ def test_build_b52_operations_binds_restore_to_the_isolated_target_compose(
     assert len(calls) == 2
     assert all(call[2]["compose_file"] == lab.TARGET_COMPOSE for call in calls)
     assert restore_kwargs["network_name"] == f"{lab.TARGET_PROJECT}_restore_internal"
+    assert restore_kwargs["backup_root"] == lab.BACKUP_INPUT
     assert restore_kwargs["docker"] == lab.DOCKER
     assert restore_kwargs["docker_socket"] == str(lab.DOCKER_SOCKET)
 
@@ -499,6 +504,8 @@ def test_b52_runtime_configs_bind_app_and_backup_to_one_source_without_window_re
     monkeypatch.setattr(importlib, "import_module", import_module)
     monkeypatch.setattr(lab, "MS3_SOURCE", source)
     monkeypatch.setattr(lab, "STATE", tmp_path / "state")
+    backup_input = tmp_path / "backup-input"
+    monkeypatch.setattr(lab, "BACKUP_INPUT", backup_input)
     monkeypatch.setattr(lab, "_read_env", lambda _path: env)
 
     offline, settings, backup = lab._b52_runtime_configuration()
@@ -512,6 +519,8 @@ def test_b52_runtime_configs_bind_app_and_backup_to_one_source_without_window_re
     assert backup.request.uri == env["STAGE6_BACKUP_URI"]
     assert backup.request.database == "b5_source_data"
     assert backup.request.collections == ("processed_pdfs", "fs.files", "fs.chunks")
+    assert backup.destination_directory == backup_input
+    assert backup.temporary_directory == tmp_path / "state" / "private-tmp"
     assert offline.lock_path == backup.lock_path
     assert offline.journal_path == backup.journal_path
     assert not hasattr(offline, "window")
@@ -759,6 +768,175 @@ def test_a2_topology_restore_gate_finds_report_run_before_safe_preflight_abort(
                 read_journal=lambda _path, value=invalid_records: value,
                 read_lock_state=lambda _content: {"state": "released"},
             )
+
+
+def test_a2_topology_restore_gate_accepts_only_closed_prepublication_a3_failure(
+    tmp_path,
+):
+    from types import SimpleNamespace
+    from scripts.stage6_b5_lab import _validate_a2_topology_restore_gate
+
+    result = SimpleNamespace(
+        to_dict=lambda: {
+            "inventory": {"report_id": "report-a2", "items": []},
+            "actions": [],
+            "decisions": [],
+        }
+    )
+    journal_path = tmp_path / "offline.journal.jsonl"
+    lock_path = tmp_path / "offline.lock"
+    lock_path.write_bytes(b"released")
+    backup_dir = tmp_path / "backup-input"
+    temporary_dir = tmp_path / "private-tmp"
+    backup_dir.mkdir()
+    temporary_dir.mkdir()
+    a2 = [
+        {"run_id": "a2-run", "event": "run_started"},
+        {"run_id": "a2-run", "event": "offline_window_opened"},
+        {
+            "run_id": "a2-run",
+            "event": "offline_inventory_completed",
+            "report_id": "report-a2",
+        },
+        {"run_id": "a2-run", "event": "offline_window_closed"},
+    ]
+    aborted_a3 = [
+        {"run_id": "a3-preflight", "event": "run_started", "phase": "preflight"},
+        {
+            "run_id": "a3-preflight",
+            "event": "operation_started",
+            "operation": "validate_preconditions",
+            "phase": "preflight",
+        },
+        {
+            "run_id": "a3-preflight",
+            "event": "operation_outcome_ambiguous",
+            "operation": "validate_preconditions",
+            "phase": "preflight",
+            "error_type": "IsolationError",
+        },
+        {
+            "run_id": "a3-preflight",
+            "event": "run_aborted",
+            "phase": "aborted",
+            "safe_to_mutate": False,
+        },
+    ]
+    a3_operations = (
+        ("validate_preconditions", "preflight"),
+        ("preflight", "preflight"),
+        ("validate_preconditions", "network_quarantined"),
+        ("quarantine_network", "network_quarantined"),
+        ("validate_preconditions", "network_quarantined"),
+        ("control_restarts", "network_quarantined"),
+        ("validate_preconditions", "writers_drained"),
+        ("drain_writers", "writers_drained"),
+        ("validate_preconditions", "mongo_recovered"),
+        ("recover_mongo", "mongo_recovered"),
+        ("validate_preconditions", "mongo_recovered"),
+        ("wait_mongo_ready", "mongo_recovered"),
+        ("validate_preconditions", "mongo_recovered"),
+        ("probe_offline_allowed", "mongo_recovered"),
+        ("validate_preconditions", "mongo_recovered"),
+        ("probe_writer_denied", "mongo_recovered"),
+        ("validate_preconditions", "mongo_recovered"),
+        ("inspect_connections", "mongo_recovered"),
+    )
+    failed_a3 = [
+        {
+            "run_id": "a3-failed",
+            "event": "run_started",
+            "phase": "preflight",
+        }
+    ]
+    for operation, phase in a3_operations:
+        failed_a3.extend(
+            (
+                {
+                    "run_id": "a3-failed",
+                    "event": "operation_started",
+                    "operation": operation,
+                    "phase": phase,
+                },
+                {
+                    "run_id": "a3-failed",
+                    "event": "operation_completed",
+                    "operation": operation,
+                    "phase": phase,
+                    "verified": True,
+                    "simulated": False,
+                },
+            )
+        )
+        if (operation, phase) in (
+            ("control_restarts", "network_quarantined"),
+            ("drain_writers", "writers_drained"),
+            ("wait_mongo_ready", "mongo_recovered"),
+        ):
+            failed_a3.append(
+                {
+                    "run_id": "a3-failed",
+                    "event": "phase_completed",
+                    "phase": phase,
+                }
+            )
+    failed_a3.extend(
+        (
+            {
+                "run_id": "a3-failed",
+                "event": "offline_window_opened",
+                "phase": "reconcile",
+            },
+            {
+                "run_id": "a3-failed",
+                "event": "backup_run_started",
+                "phase": "backup",
+            },
+            {
+                "run_id": "a3-failed",
+                "event": "backup_run_failed",
+                "phase": "backup",
+                "exception_type": "FileNotFoundError",
+            },
+            {
+                "run_id": "a3-failed",
+                "event": "offline_window_closed",
+                "phase": "reconcile",
+            },
+        )
+    )
+    records = [*a2, *aborted_a3, *failed_a3]
+    kwargs = {
+        "journal_path": journal_path,
+        "lock_path": lock_path,
+        "read_journal": lambda _path: records,
+        "read_lock_state": lambda _content: {"state": "released"},
+        "backup_storage_paths": (backup_dir, temporary_dir),
+    }
+
+    assert _validate_a2_topology_restore_gate(result, **kwargs) == (
+        "report-a2",
+        "a2-run",
+    )
+
+    unsafe_records = (
+        [*records[:-2], {**records[-2], "exception_type": "RuntimeError"}, records[-1]],
+        [*records[:-2], {**records[-2], "event": "backup_run_completed"}, records[-1]],
+        [*records[:-1], {**records[-1], "event": "run_aborted"}],
+        [*records, {"run_id": "a3-failed", "event": "backup_dump_completed"}],
+    )
+    for invalid_records in unsafe_records:
+        bad_kwargs = {
+            **kwargs,
+            "read_journal": lambda _path, value=invalid_records: value,
+        }
+        with pytest.raises(RuntimeError, match="refusing topology restoration"):
+            _validate_a2_topology_restore_gate(result, **bad_kwargs)
+
+    partial_archive = backup_dir / "partial.archive"
+    partial_archive.write_bytes(b"partial")
+    with pytest.raises(RuntimeError, match="refusing topology restoration"):
+        _validate_a2_topology_restore_gate(result, **kwargs)
 
 
 def test_b5_preflight_provider_preserves_post_restore_emptiness_for_ms3_gate(

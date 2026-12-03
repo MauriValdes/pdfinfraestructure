@@ -635,7 +635,7 @@ def _b52_runtime_configuration():
     )
     backup_config = backup_runtime.BackupRuntimeConfig(
         enabled=True,
-        destination_directory=STATE / "backups",
+        destination_directory=BACKUP_INPUT,
         temporary_directory=STATE / "private-tmp",
         lock_path=lock_path,
         journal_path=journal_path,
@@ -657,6 +657,7 @@ def _validate_a2_topology_restore_gate(
     lock_path: Path,
     read_journal,
     read_lock_state,
+    backup_storage_paths: tuple[Path, ...] = (),
 ) -> tuple[str, str]:
     if not callable(getattr(result, "to_dict", None)):
         raise RuntimeError("A2 result is missing its typed public report")
@@ -759,39 +760,150 @@ def _validate_a2_topology_restore_gate(
     )
     later_records = records[a2_end + 1 :]
     if later_records:
-        later_run_ids = {record.get("run_id") for record in later_records}
-        if len(later_run_ids) != 1 or None in later_run_ids:
+        later_runs = []
+        for record in later_records:
+            current_run_id = record.get("run_id")
+            if not current_run_id:
+                raise RuntimeError(
+                    "journal has unsafe records after A2; refusing topology restoration"
+                )
+            if not later_runs or later_runs[-1][0].get("run_id") != current_run_id:
+                later_runs.append([record])
+            else:
+                later_runs[-1].append(record)
+        if len(later_runs) > 2 or len(
+            {group[0].get("run_id") for group in later_runs}
+        ) != len(later_runs):
             raise RuntimeError(
                 "journal has unsafe records after A2; refusing topology restoration"
             )
-        later_run_id = next(iter(later_run_ids))
-        later_run = [
-            record
-            for record in later_records
-            if record.get("run_id") == later_run_id
+        preflight_abort = [
+            ("run_started", "preflight", None),
+            ("operation_started", "preflight", "validate_preconditions"),
+            ("operation_outcome_ambiguous", "preflight", "validate_preconditions"),
+            ("run_aborted", "aborted", None),
         ]
-        later_events = [record.get("event") for record in later_run]
-        if (
-            len(later_run) != 4
-            or later_events
-            != [
-                "run_started",
-                "operation_started",
-                "operation_outcome_ambiguous",
-                "run_aborted",
+        backup_operations = (
+            ("validate_preconditions", "preflight"),
+            ("preflight", "preflight"),
+            ("validate_preconditions", "network_quarantined"),
+            ("quarantine_network", "network_quarantined"),
+            ("validate_preconditions", "network_quarantined"),
+            ("control_restarts", "network_quarantined"),
+            ("validate_preconditions", "writers_drained"),
+            ("drain_writers", "writers_drained"),
+            ("validate_preconditions", "mongo_recovered"),
+            ("recover_mongo", "mongo_recovered"),
+            ("validate_preconditions", "mongo_recovered"),
+            ("wait_mongo_ready", "mongo_recovered"),
+            ("validate_preconditions", "mongo_recovered"),
+            ("probe_offline_allowed", "mongo_recovered"),
+            ("validate_preconditions", "mongo_recovered"),
+            ("probe_writer_denied", "mongo_recovered"),
+            ("validate_preconditions", "mongo_recovered"),
+            ("inspect_connections", "mongo_recovered"),
+        )
+        failed_backup = [("run_started", "preflight", None)]
+        completed_phases = {
+            ("control_restarts", "network_quarantined"): "network_quarantined",
+            ("drain_writers", "writers_drained"): "writers_drained",
+            ("wait_mongo_ready", "mongo_recovered"): "mongo_recovered",
+        }
+        for operation, phase in backup_operations:
+            failed_backup.extend(
+                (
+                    ("operation_started", phase, operation),
+                    ("operation_completed", phase, operation),
+                )
+            )
+            completed_phase = completed_phases.get((operation, phase))
+            if completed_phase:
+                failed_backup.append(
+                    ("phase_completed", completed_phase, None)
+                )
+        failed_backup.extend(
+            (
+                ("offline_window_opened", "reconcile", None),
+                ("backup_run_started", "backup", None),
+                ("backup_run_failed", "backup", None),
+                ("offline_window_closed", "reconcile", None),
+            )
+        )
+        preflight_pattern = [
+            ("run_started", "preflight", None),
+            ("operation_started", "preflight", "validate_preconditions"),
+            ("operation_outcome_ambiguous", "preflight", "validate_preconditions"),
+            ("run_aborted", "aborted", None),
+        ]
+        if len(later_runs) == 2:
+            allowed_run_patterns = [
+                ("preflight_abort", preflight_pattern),
+                ("backup_destination_failure", failed_backup),
             ]
-            or later_run[0].get("phase") != "preflight"
-            or later_run[1].get("phase") != "preflight"
-            or later_run[1].get("operation") != "validate_preconditions"
-            or later_run[2].get("phase") != "preflight"
-            or later_run[2].get("operation") != "validate_preconditions"
-            or later_run[2].get("error_type") != "IsolationError"
-            or later_run[3].get("phase") != "aborted"
-            or later_run[3].get("safe_to_mutate") is not False
-        ):
+        elif len(later_runs) == 1:
+            single_run_shape = [
+                (record.get("event"), record.get("phase"), record.get("operation"))
+                for record in later_runs[0]
+            ]
+            allowed_run_patterns = [
+                (
+                    "preflight_abort"
+                    if single_run_shape == preflight_pattern
+                    else "backup_destination_failure",
+                    preflight_pattern
+                    if single_run_shape == preflight_pattern
+                    else failed_backup,
+                )
+            ]
+        else:
+            allowed_run_patterns = []
+        if len(later_runs) != len(allowed_run_patterns):
             raise RuntimeError(
                 "journal has unsafe records after A2; refusing topology restoration"
             )
+        for later_run, (pattern, expected) in zip(
+            later_runs, allowed_run_patterns
+        ):
+            later_run_id = later_run[0].get("run_id") if later_run else None
+            if not later_run_id or [
+                (record.get("event"), record.get("phase"), record.get("operation"))
+                for record in later_run
+            ] != expected:
+                raise RuntimeError(
+                    "journal has unsafe records after A2; refusing topology restoration"
+                )
+            if pattern == "preflight_abort":
+                if (
+                    later_run[2].get("error_type") != "IsolationError"
+                    or later_run[3].get("safe_to_mutate") is not False
+                ):
+                    raise RuntimeError(
+                        "journal has unsafe records after A2; refusing topology restoration"
+                    )
+            else:
+                if (
+                    later_run[-2].get("exception_type") != "FileNotFoundError"
+                    or any(
+                        record.get("verified") is not True
+                        or record.get("simulated") is not False
+                        for record in later_run
+                        if record.get("event") == "operation_completed"
+                    )
+                ):
+                    raise RuntimeError(
+                        "journal has unsafe records after A2; refusing topology restoration"
+                    )
+        for path in backup_storage_paths:
+            path = Path(path)
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if not path.is_dir() or path.is_symlink() or any(path.iterdir()):
+                raise RuntimeError(
+                    "backup or temporary artifacts exist after failed A3; "
+                    "refusing topology restoration"
+                )
     lock_state = read_lock_state(lock_path.read_bytes())
     if not isinstance(lock_state, dict) or lock_state.get("state") != "released":
         raise RuntimeError(
@@ -818,6 +930,11 @@ async def restore_source_topology_after_a2(
         lock_path=SHARED_STATE / "offline.lock",
         read_journal=maintenance.read_journal,
         read_lock_state=maintenance._read_lock_state,
+        backup_storage_paths=(
+            BACKUP_INPUT,
+            STATE / "backups",
+            STATE / "private-tmp",
+        ),
     )
 
     confirmation = (
