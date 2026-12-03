@@ -117,7 +117,9 @@ def probe(client, operation: str) -> dict:
 
 
 def probe_once(operation: str, host: str | None = None) -> dict:
-    uri = os.environ.get("MONGO_URL")
+    uri = os.environ.get(
+        "MONGO_INSPECTOR_URL" if operation == "census" else "MONGO_URL"
+    )
     if not uri:
         return {
             "ok": False,
@@ -163,7 +165,12 @@ def _serve() -> None:
                 if self.path != "/" or not 0 < length <= 4096:
                     raise ValueError
                 request = json.loads(self.rfile.read(length))
-                result = probe(client, request.get("operation"))
+                operation = request.get("operation")
+                result = (
+                    probe_once(operation)
+                    if operation == "census"
+                    else probe(client, operation)
+                )
                 body = json.dumps(result, separators=(",", ":")).encode()
             except Exception:
                 body = b'{"ok":false,"kind":"unexpected_mongo_error","error":"InvalidProbeRequest"}'
@@ -236,7 +243,9 @@ def _supervise(command: list[str]) -> int:
         _wait_ready()
         if received_signal is not None:
             return 128 + received_signal
-        application = subprocess.Popen(command)
+        application_environment = os.environ.copy()
+        application_environment.pop("MONGO_INSPECTOR_URL", None)
+        application = subprocess.Popen(command, env=application_environment)
         while True:
             try:
                 result = application.wait()

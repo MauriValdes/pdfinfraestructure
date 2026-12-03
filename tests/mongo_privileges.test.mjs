@@ -583,7 +583,10 @@ test("non-destructive provisioner creates, reconciles and safely reruns on isola
   fixturePort = await availableLoopbackPort();
   project = `stage6-provision-${process.pid}-${randomBytes(6).toString("hex")}`;
   credentials = Object.fromEntries(
-    ["bootstrap", "application", "backup", "restore", "testing", "inspector"].map((name) => [
+    [
+      "bootstrap", "application", "backup", "restore", "restoreValidation",
+      "testing", "asyncProcessing", "inspector",
+    ].map((name) => [
       name,
       randomBytes(32).toString("base64url"),
     ]),
@@ -598,11 +601,15 @@ test("non-destructive provisioner creates, reconciles and safely reruns on isola
       application: "provision_app",
       testing: "pdf_database_test",
       restore: "provision_restore",
+      async_processing: "pdf_async_processing",
     },
     users: {
       application: "pdf_ms3_app",
       backup: "pdf_mongo_backup",
       restore: "pdf_mongo_restore",
+      restore_validation: "pdf_mongo_restore_validation",
+      async_processing: "pdf_async_processing",
+      inspector: "pdf_mongo_inspector",
       testing: "pdf_ms3_test",
     },
     rotation: {
@@ -619,7 +626,10 @@ test("non-destructive provisioner creates, reconciles and safely reruns on isola
       pdf_mongo_backup: credentials.backup,
       pdf_mongo_backupConfirm: credentials.backup,
       pdf_mongo_restore: credentials.restore,
+      pdf_mongo_restore_validation: credentials.restoreValidation,
       pdf_ms3_test: credentials.testing,
+      pdf_async_processing: credentials.asyncProcessing,
+      pdf_mongo_inspector: credentials.inspector,
     }),
   };
 
@@ -769,8 +779,11 @@ test("non-destructive provisioner creates, reconciles and safely reruns on isola
 
       const expectedIdentity = [
         ["application", "pdf_ms3_app", "provision_app"],
+        ["async_processing", "pdf_async_processing", "pdf_async_processing"],
         ["backup", "pdf_mongo_backup", "provision_app"],
         ["restore", "pdf_mongo_restore", "provision_restore"],
+        ["restore_validation", "pdf_mongo_restore_validation", "provision_restore"],
+        ["inspector", "pdf_mongo_inspector", "admin"],
         ["testing", "pdf_ms3_test", "pdf_database_test"],
       ];
       for (const [kind, username, namespace] of expectedIdentity) {
@@ -785,7 +798,9 @@ test("non-destructive provisioner creates, reconciles and safely reruns on isola
         const sourceIdentity = kind === "testing" ? "application" : kind;
         const expectedPrivileges = roleMatrix.identities[sourceIdentity].privileges.map(
           ({ resource, actions }) => ({
-            resource: { ...resource, db: namespace },
+            resource: kind === "inspector"
+              ? { ...resource }
+              : { ...resource, db: namespace },
             actions: [...actions].sort(),
           }),
         ).sort((left, right) =>
@@ -798,8 +813,15 @@ test("non-destructive provisioner creates, reconciles and safely reruns on isola
           JSON.stringify(left.resource).localeCompare(JSON.stringify(right.resource)),
         );
         assert.deepEqual(actualPrivileges, expectedPrivileges, `${kind} effective privileges must exactly match the matrix`);
-        assert.ok(actualPrivileges.every(({ resource }) =>
-          resource.db === namespace && resource.cluster !== true && resource.anyResource !== true));
+        if (kind === "inspector") {
+          assert.deepEqual(actualPrivileges, [{
+            resource: { cluster: true },
+            actions: ["inprog"],
+          }]);
+        } else {
+          assert.ok(actualPrivileges.every(({ resource }) =>
+            resource.db === namespace && resource.cluster !== true && resource.anyResource !== true));
+        }
       }
       assertUnauthorized(
         "pdf_ms3_app",
@@ -828,6 +850,18 @@ test("non-destructive provisioner creates, reconciles and safely reruns on isola
         'db.getSiblingDB("provision_app").processed_pdfs.findOne()',
         "admin",
         "provision_restore",
+      );
+      assertUnauthorized(
+        "pdf_mongo_restore_validation",
+        credentials.restoreValidation,
+        'db.getSiblingDB("provision_restore").processed_pdfs.insertOne({unauthorized:true})',
+        "admin",
+        "provision_restore",
+      );
+      assertUnauthorized(
+        "pdf_mongo_inspector",
+        credentials.inspector,
+        'db.adminCommand({killOp:1,op:1})',
       );
       const backupUri =
         `mongodb://pdf_mongo_backup:${credentials.backup}@mongo:27017/provision_app?authSource=provision_app`;

@@ -317,10 +317,20 @@ contraseñas de las cuentas nuevas:
 docker compose --env-file .env -p pdf-http-test -f docker-compose.http-test.yml exec db mongosh --host 127.0.0.1 --username "<MONGO_INITDB_ROOT_USERNAME>" --password --authenticationDatabase admin /opt/provision_mongo_users.js
 ```
 
-El script es idempotente y valida que `pdf_ms3_test` tenga exclusivamente el
-rol `readWrite` sobre `pdf_database_test`; también verifica la cuenta
-`pdf_ms3_app` sobre `pdf_database_dev`. Ambas cuentas se crean dentro de esta
-instancia MongoDB aislada. **MS3 en el entorno HTTP usa exclusivamente
+El script es idempotente y administra identidades separadas para aplicación,
+testing, backup, restore, validación read-only, inspección operativa y
+procesamiento asíncrono. Configure `PROVISION_MONGO_CONFIG_JSON.databases`
+con `application`, `testing`, `restore` y `async_processing`; `restore` y
+`restore_validation` apuntan al mismo namespace aislado, pero tienen usuarios
+y roles distintos. El usuario `inspector` se crea en `admin` con únicamente
+`inprog` sobre `{cluster: true}`. Las contraseñas nuevas se solicitan de forma
+oculta; no se colocan en la matriz versionada. Root se utiliza solo en esta
+sesión administrativa de provisioning y en el healthcheck local de Mongo, no
+como credencial de los servicios runtime.
+
+El script valida que `pdf_ms3_test` tenga exclusivamente el rol de testing
+sobre `pdf_database_test` y que `pdf_ms3_app` siga limitado a
+`pdf_database_dev`. **MS3 en el entorno HTTP usa exclusivamente
 `pdf_ms3_test`** mediante `MONGO_TEST_URL_DOCKER`; no se inyectan la URI ni las
 credenciales de `pdf_ms3_app`.
 
@@ -332,6 +342,40 @@ el acceso positivo a la base de testing:
 docker compose --env-file .env -p pdf-http-test -f docker-compose.http-test.yml exec db mongosh --host 127.0.0.1 --username pdf_ms3_test --password --authenticationDatabase pdf_database_test --eval "db.runCommand({connectionStatus: 1, showPrivileges: true}).authInfo.authenticatedUserRoles"
 docker compose --env-file .env -p pdf-http-test -f docker-compose.http-test.yml exec db mongosh --host 127.0.0.1 --username pdf_ms3_test --password --authenticationDatabase pdf_database_test --eval "const r = db.getSiblingDB('pdf_database_test').runCommand({listCollections: 1, nameOnly: true}); if (r.ok !== 1) quit(2); print('Acceso a pdf_database_test confirmado')"
 ```
+
+### Stage 6 — configuración externa B2.3/B4.2
+
+`.env.example` enumera las entradas de `OfflineRuntimeConfig` y `OfflineSettings`
+de A2, límites de inventario/lease, los paths privados/persistentes/compartidos,
+y el target `IsolationTarget` de la composición externa. También enumera las
+entradas reales de `BackupRuntimeConfig`, `DumpRequest`, `RestoreTarget` y
+`RestoredMongoValidator` consultadas en MS3 `feature/stage6-integration`
+(`eec52d8`). Es una plantilla:
+los paths deben existir con permisos restrictivos, las identidades deben
+aprovisionarse por separado y los identificadores de instancia de restore deben
+validarse contra el destino aislado. Maintenance, backup y restore permanecen
+deshabilitados por defecto. El scheduler retiene siete backups válidos; esa
+política no es un parámetro de `BackupRuntimeConfig`.
+
+Para importar la implementación A2 en un proceso administrativo Linux/WSL sin
+duplicar dependencias ni cambiar `pdfcrudservice`, desde el directorio de
+infraestructura sincronice el entorno bloqueado de MS3 y añada ambos repos a
+`PYTHONPATH`:
+
+```bash
+cd ../pdfcrudservice
+uv sync --locked
+export PDFINFRA_ROOT="$(realpath ../pdfinfraestructure)"
+export PYTHONPATH="$PWD:$PDFINFRA_ROOT"
+uv run --locked python -c \
+  "from src.maintenance.offline_runtime import OfflineRuntimeConfig, build_offline_reconciliation_runtime; from src.maintenance.offline_maintenance import OfflineSettings; print('A2 runtime importable')"
+```
+
+La configuración se construye en ese mismo proceso con los valores explícitos
+de `.env`; `MONGO_INSPECTOR_URL_DOCKER` se limita al probe. El supervisor elimina
+esa variable del entorno del proceso writer. Ninguno de estos pasos activa
+operaciones ni valida conectividad efectiva: la integración conjunta B5 sigue
+siendo obligatoria.
 
 Compruebe también que la misma cuenta no puede listar colecciones de
 `pdf_database_dev`. Se acepta únicamente el código MongoDB 13 (`Unauthorized`),
@@ -351,7 +395,7 @@ docker compose --env-file .env -p pdf-http-test -f docker-compose.http-test.yml 
 ```
 
 Verifique que la sesión de la cuenta de pruebas muestra únicamente el rol
-`readWrite` en la base de pruebas y que una operación sobre
+`pdfinfra_testing_v1` en la base de pruebas y que una operación sobre
 `pdf_database_dev` es denegada. La disponibilidad pública local queda en
 `http://127.0.0.1:18080` por defecto; `HTTP_TEST_HOST_PORT` permite cambiar el
 puerto. El worker continúa deshabilitado, por lo que este entorno verifica la

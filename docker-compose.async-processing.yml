@@ -55,7 +55,7 @@ services:
       db:
         condition: service_healthy
     environment:
-      MONGO_URL: "mongodb://${INTEGRATION_MONGO_ROOT_USERNAME:?Set INTEGRATION_MONGO_ROOT_USERNAME}:${INTEGRATION_MONGO_ROOT_PASSWORD:?Set INTEGRATION_MONGO_ROOT_PASSWORD}@db:27017/pdf_async_processing?authSource=admin"
+      MONGO_URL: "mongodb://${INTEGRATION_MONGO_APP_USERNAME:?Set INTEGRATION_MONGO_APP_USERNAME}:${INTEGRATION_MONGO_APP_PASSWORD:?Set INTEGRATION_MONGO_APP_PASSWORD}@db:27017/pdf_async_processing?authSource=pdf_async_processing"
       MONGO_DB_DEV: pdf_async_processing
       MONGO_COLLECTION: processed_pdfs
       EXTRACT_SERVICE_URL: http://traefik-internal:8080
@@ -84,7 +84,7 @@ services:
       db:
         condition: service_healthy
     environment:
-      MONGO_URL: "mongodb://${INTEGRATION_MONGO_ROOT_USERNAME:?Set INTEGRATION_MONGO_ROOT_USERNAME}:${INTEGRATION_MONGO_ROOT_PASSWORD:?Set INTEGRATION_MONGO_ROOT_PASSWORD}@db:27017/pdf_async_processing?authSource=admin"
+      MONGO_URL: "mongodb://${INTEGRATION_MONGO_APP_USERNAME:?Set INTEGRATION_MONGO_APP_USERNAME}:${INTEGRATION_MONGO_APP_PASSWORD:?Set INTEGRATION_MONGO_APP_PASSWORD}@db:27017/pdf_async_processing?authSource=pdf_async_processing"
       MONGO_DB_DEV: pdf_async_processing
       MONGO_COLLECTION: processed_pdfs
       EXTRACT_SERVICE_URL: http://traefik-internal:8080

@@ -22,6 +22,26 @@
         }
       ]
     },
+    "async_processing": {
+      "roleName": "pdfinfra_async_processing_v1",
+      "users": ["pdf_async_processing"],
+      "databases": ["pdf_async_processing"],
+      "purpose": "Runtime identity used only by the async MS3 API and worker in their dedicated database.",
+      "privileges": [
+        {
+          "resource": { "db": "pdf_async_processing", "collection": "processed_pdfs" },
+          "actions": ["find", "insert", "update", "remove", "createIndex"]
+        },
+        {
+          "resource": { "db": "pdf_async_processing", "collection": "fs.files" },
+          "actions": ["find", "insert", "remove", "createIndex"]
+        },
+        {
+          "resource": { "db": "pdf_async_processing", "collection": "fs.chunks" },
+          "actions": ["find", "insert", "remove", "createIndex"]
+        }
+      ]
+    },
     "backup": {
       "roleName": "pdfinfra_backup_v1",
       "users": ["pdf_mongo_backup"],
@@ -70,6 +90,42 @@
         }
       ]
     },
+    "restore_validation": {
+      "roleName": "pdfinfra_restore_validation_v1",
+      "users": ["pdf_mongo_restore_validation"],
+      "databases": ["stage6_restore"],
+      "purpose": "Read-only validation of the isolated restored database; separate from the restore mutator.",
+      "privileges": [
+        {
+          "resource": { "db": "stage6_restore", "collection": "" },
+          "actions": ["listCollections"]
+        },
+        {
+          "resource": { "db": "stage6_restore", "collection": "processed_pdfs" },
+          "actions": ["find", "listIndexes"]
+        },
+        {
+          "resource": { "db": "stage6_restore", "collection": "fs.files" },
+          "actions": ["find", "listIndexes"]
+        },
+        {
+          "resource": { "db": "stage6_restore", "collection": "fs.chunks" },
+          "actions": ["find", "listIndexes"]
+        }
+      ]
+    },
+    "inspector": {
+      "roleName": "pdfinfra_inspector_v1",
+      "users": ["pdf_mongo_inspector"],
+      "databases": ["admin"],
+      "purpose": "Exclusive operational connection census identity; currentOp inprog only.",
+      "privileges": [
+        {
+          "resource": { "cluster": true },
+          "actions": ["inprog"]
+        }
+      ]
+    },
     "testing": {
       "roleName": "pdfinfra_testing_v1",
       "users": ["pdf_ms3_test"],
@@ -90,7 +146,7 @@
     "backup or restore built-ins (instance-wide scope)",
     "dropDatabase",
     "userAdmin, userAdminAnyDatabase, role management, grant/revoke roles",
-    "cluster, server, replication, shutdown, or filesystem actions",
+    "cluster actions except inspector inprog on {cluster: true}; server, replication, shutdown, or filesystem actions",
     "runtime access to unrelated databases"
   ]
 }

@@ -175,6 +175,7 @@ services:
       # --- MongoDB (usuarios independientes de aplicación y testing) ---
       MONGO_URL: "${MONGO_URL_DOCKER:?Defina MONGO_URL_DOCKER en el archivo .env}"
       MONGO_TEST_URL: "${MONGO_TEST_URL_DOCKER:?Defina MONGO_TEST_URL_DOCKER en el archivo .env}"
+      MONGO_INSPECTOR_URL: "${MONGO_INSPECTOR_URL_DOCKER:?Defina MONGO_INSPECTOR_URL_DOCKER en el archivo .env}"
       MONGO_DB_DEV: ${MONGO_DB_DEV:-pdf_database_dev}
       MONGO_COLLECTION: ${MONGO_COLLECTION:-processed_pdfs}
       # --- Propiedad de carga de MS3 (opcionales; defaults en Settings) ---
@@ -227,6 +228,7 @@ services:
         condition: service_healthy
     environment:
       MONGO_URL: "${MONGO_URL_DOCKER:?Defina MONGO_URL_DOCKER en el archivo .env}"
+      MONGO_INSPECTOR_URL: "${MONGO_INSPECTOR_URL_DOCKER:?Defina MONGO_INSPECTOR_URL_DOCKER en el archivo .env}"
       MONGO_DB_DEV: ${MONGO_DB_DEV:-pdf_database_dev}
       MONGO_COLLECTION: ${MONGO_COLLECTION:-processed_pdfs}
       MAINTENANCE_ENABLED: ${MAINTENANCE_ENABLED:-false}
@@ -250,6 +252,7 @@ services:
         condition: service_healthy
     environment:
       MONGO_URL: "${MONGO_URL_DOCKER:?Defina MONGO_URL_DOCKER en el archivo .env}"
+      MONGO_INSPECTOR_URL: "${MONGO_INSPECTOR_URL_DOCKER:?Defina MONGO_INSPECTOR_URL_DOCKER en el archivo .env}"
     volumes:
       - ./scripts/mongo_network_probe.py:/opt/pdfinfra_mongo_probe.py:ro
     networks:
@@ -264,6 +267,7 @@ services:
     command: ["sleep", "infinity"]
     environment:
       MONGO_URL: "${MONGO_URL_DOCKER:?Defina MONGO_URL_DOCKER en el archivo .env}"
+      MONGO_INSPECTOR_URL: "${MONGO_INSPECTOR_URL_DOCKER:?Defina MONGO_INSPECTOR_URL_DOCKER en el archivo .env}"
     volumes:
       - ./scripts/mongo_network_probe.py:/opt/pdfinfra_mongo_probe.py:ro
     networks:
@@ -278,6 +282,7 @@ services:
     command: ["sleep", "infinity"]
     environment:
       MONGO_URL: "${MONGO_URL_DOCKER:?Defina MONGO_URL_DOCKER en el archivo .env}"
+      MONGO_INSPECTOR_URL: "${MONGO_INSPECTOR_URL_DOCKER:?Defina MONGO_INSPECTOR_URL_DOCKER en el archivo .env}"
     volumes:
       - ./scripts/mongo_network_probe.py:/opt/pdfinfra_mongo_probe.py:ro
     networks:

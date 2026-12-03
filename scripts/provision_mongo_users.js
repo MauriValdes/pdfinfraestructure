@@ -119,29 +119,43 @@ function buildAccounts(matrix, config) {
   }
   if (
     config.users
-    && any(Object.keys(config.users), (kind) => !["application", "backup", "restore", "testing"].includes(kind))
+    && any(Object.keys(config.users), (kind) => ![
+      "application", "async_processing", "backup", "restore",
+      "restore_validation", "inspector", "testing",
+    ].includes(kind))
   ) {
     fail("La configuración contiene una identidad no administrada.");
   }
   const databaseNames = {
     application: config.databases.application,
+    async_processing: config.databases.async_processing,
     testing: config.databases.testing,
     restore: config.databases.restore,
+    inspector: "admin",
   };
   for (const [kind, databaseName] of Object.entries(databaseNames)) {
+    if (kind === "inspector") continue;
     if (!isIdentifier(databaseName) || ["admin", "local", "config"].includes(databaseName)) {
       fail(`Namespace inválido para la identidad ${kind}.`);
     }
   }
-  if (new Set(Object.values(databaseNames)).size !== 3) {
-    fail("Application, testing y restore requieren bases de datos distintas.");
+  if (new Set([
+    databaseNames.application,
+    databaseNames.testing,
+    databaseNames.restore,
+    databaseNames.async_processing,
+  ]).size !== 4) {
+    fail("Application, testing, async processing y restore requieren bases de datos distintas.");
   }
 
   const accounts = [];
   const definitions = [
     { kind: "application", database: databaseNames.application, source: "application" },
+    { kind: "async_processing", database: databaseNames.async_processing, source: "async_processing" },
     { kind: "backup", database: databaseNames.application, source: "backup" },
     { kind: "restore", database: databaseNames.restore, source: "restore" },
+    { kind: "restore_validation", database: databaseNames.restore, source: "restore_validation" },
+    { kind: "inspector", database: databaseNames.inspector, source: "inspector" },
     { kind: "testing", database: databaseNames.testing, source: "application" },
   ];
   for (const definition of definitions) {
@@ -164,29 +178,45 @@ function buildAccounts(matrix, config) {
       fail(`La matriz no define privilegios para ${definition.kind}.`);
     }
 
-    const approvedActions = {
+    const approvedPrivileges = {
       application: {
-        processed_pdfs: ["find", "insert", "update", "remove", "createIndex"],
-        "fs.files": ["find", "insert", "remove", "createIndex"],
-        "fs.chunks": ["find", "insert", "remove", "createIndex"],
+        processed_pdfs: { actions: ["find", "insert", "update", "remove", "createIndex"] },
+        "fs.files": { actions: ["find", "insert", "remove", "createIndex"] },
+        "fs.chunks": { actions: ["find", "insert", "remove", "createIndex"] },
+      },
+      async_processing: {
+        processed_pdfs: { actions: ["find", "insert", "update", "remove", "createIndex"] },
+        "fs.files": { actions: ["find", "insert", "remove", "createIndex"] },
+        "fs.chunks": { actions: ["find", "insert", "remove", "createIndex"] },
       },
       backup: {
-        "": ["listCollections"],
-        processed_pdfs: ["find", "listIndexes"],
-        "fs.files": ["find", "listIndexes"],
-        "fs.chunks": ["find", "listIndexes"],
+        "": { actions: ["listCollections"] },
+        processed_pdfs: { actions: ["find", "listIndexes"] },
+        "fs.files": { actions: ["find", "listIndexes"] },
+        "fs.chunks": { actions: ["find", "listIndexes"] },
       },
       restore: {
-        "": ["listCollections"],
-        processed_pdfs: ["insert", "createIndex", "createCollection", "dropCollection"],
-        "fs.files": ["insert", "createIndex", "createCollection", "dropCollection"],
-        "fs.chunks": ["insert", "createIndex", "createCollection", "dropCollection"],
+        "": { actions: ["listCollections"] },
+        processed_pdfs: { actions: ["insert", "createIndex", "createCollection", "dropCollection"] },
+        "fs.files": { actions: ["insert", "createIndex", "createCollection", "dropCollection"] },
+        "fs.chunks": { actions: ["insert", "createIndex", "createCollection", "dropCollection"] },
+      },
+      restore_validation: {
+        "": { actions: ["listCollections"] },
+        processed_pdfs: { actions: ["find", "listIndexes"] },
+        "fs.files": { actions: ["find", "listIndexes"] },
+        "fs.chunks": { actions: ["find", "listIndexes"] },
+      },
+      inspector: {
+        cluster: { resource: { cluster: true }, actions: ["inprog"] },
       },
     }[definition.source];
     const collections = sourceIdentity.privileges.map(
-      (privilege) => privilege?.resource?.collection,
+      (privilege) => definition.source === "inspector"
+        ? "cluster"
+        : privilege?.resource?.collection,
     );
-    const approvedCollections = Object.keys(approvedActions);
+    const approvedCollections = Object.keys(approvedPrivileges);
     if (
       !Array.isArray(sourceIdentity?.privileges)
       || sourceIdentity.privileges.length !== approvedCollections.length
@@ -197,11 +227,17 @@ function buildAccounts(matrix, config) {
     }
     for (const privilege of sourceIdentity.privileges) {
       const collection = privilege?.resource?.collection;
-      const expectedActions = approvedActions[collection];
+      const privilegeKey = definition.source === "inspector" ? "cluster" : collection;
+      const expected = approvedPrivileges[privilegeKey];
       if (
-        expectedActions === undefined
-        || privilege?.resource?.db !== sourceIdentity.databases?.[0]
-        || !sameStructure([...privilege.actions ?? []].sort(), [...expectedActions].sort())
+        expected === undefined
+        || !sameStructure(
+          privilege.resource,
+          definition.source === "inspector"
+            ? expected.resource
+            : { db: sourceIdentity.databases?.[0], collection },
+        )
+        || !sameStructure([...privilege.actions ?? []].sort(), [...expected.actions].sort())
       ) {
         fail(`La matriz no coincide con los privilegios aprobados para ${definition.kind}.`);
       }
@@ -210,21 +246,28 @@ function buildAccounts(matrix, config) {
       const collection = privilege?.resource?.collection;
       const actions = privilege?.actions;
       if (
-        typeof collection !== "string"
-        || !["", "processed_pdfs", "fs.files", "fs.chunks"].includes(collection)
+        (definition.source === "inspector"
+          ? !sameStructure(privilege?.resource, { cluster: true })
+          : typeof collection !== "string"
+            || !["", "processed_pdfs", "fs.files", "fs.chunks"].includes(collection))
         || !Array.isArray(actions)
         || actions.length === 0
         || any(actions, (action) => ![
           "find", "insert", "update", "remove", "createIndex", "listIndexes",
-          "listCollections", "createCollection", "dropCollection",
+          "listCollections", "createCollection", "dropCollection", "inprog",
         ].includes(action))
         || new Set(actions).size !== actions.length
-        || (collection === "" && any(actions, (action) => action !== "listCollections"))
+        || (definition.source === "inspector"
+          && (actions.length !== 1 || actions[0] !== "inprog"))
+        || (definition.source !== "inspector" && collection === ""
+          && any(actions, (action) => action !== "listCollections"))
       ) {
         fail(`La matriz contiene un privilegio no permitido para ${definition.kind}.`);
       }
       return {
-        resource: { db: definition.database, collection },
+        resource: definition.source === "inspector"
+          ? { cluster: true }
+          : { db: definition.database, collection },
         actions: [...actions],
       };
     });
@@ -543,7 +586,10 @@ function verifyFinalState(accounts) {
     if (
       any(user.inheritedRoles, (entry) => entry.role === "root" || entry.role === "readWrite")
       || any(user.inheritedPrivileges, ({ resource }) =>
-        resource.cluster === true || resource.anyResource === true || resource.db !== account.database)
+        resource.anyResource === true
+        || (account.kind === "inspector"
+          ? resource.cluster !== true
+          : resource.cluster === true || resource.db !== account.database))
     ) {
       fail(`La identidad ${account.username} conserva privilegios fuera de la matriz.`);
     }

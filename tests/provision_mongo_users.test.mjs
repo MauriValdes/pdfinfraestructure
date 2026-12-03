@@ -15,6 +15,7 @@ const validConfig = {
     application: "contract_app",
     testing: "contract_test",
     restore: "contract_restore",
+    async_processing: "contract_async",
   },
 };
 
@@ -23,7 +24,15 @@ function runProvisioner({
   roleMatrix = matrix,
   rootSession = true,
   passwords = Object.fromEntries(
-    ["pdf_ms3_app", "pdf_mongo_backup", "pdf_mongo_restore", "pdf_ms3_test"].map(
+    [
+      "pdf_ms3_app",
+      "pdf_mongo_backup",
+      "pdf_mongo_restore",
+      "pdf_mongo_restore_validation",
+      "pdf_ms3_test",
+      "pdf_async_processing",
+      "pdf_mongo_inspector",
+    ].map(
       (username) => [username, `${username}-fixture-password-123`],
     ),
   ),
@@ -185,6 +194,7 @@ test("provisioner rejects duplicate database namespaces before connecting", () =
         application: "shared",
         testing: "shared",
         restore: "restore_target",
+        async_processing: "async_target",
       },
     },
   });
@@ -205,6 +215,53 @@ test("provisioner rejects unsafe actions in the contractual role matrix", () => 
 test("provisioner rejects any privilege drift, including backup writes", () => {
   const altered = structuredClone(matrix);
   altered.identities.backup.privileges[1].actions.push("insert");
+  const result = runProvisioner({ roleMatrix: altered });
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.mutations.length, 0);
+  assert.match(result.output.join("\n"), /privilegios aprobados/);
+});
+
+test("inspection identity is provisioned only with cluster inprog", () => {
+  const identity = matrix.identities.inspector;
+  assert.deepEqual(identity.privileges, [{
+    resource: { cluster: true },
+    actions: ["inprog"],
+  }]);
+  assert.deepEqual(identity.databases, ["admin"]);
+
+  const result = runProvisioner();
+  assert.match(result.output.join("\n"), /Provisionamiento completo/);
+  const role = result.roles.find(({ role }) => role === identity.roleName);
+  assert.deepEqual(role.privileges, identity.privileges);
+  const inspector = result.users.find(({ user }) => user === "pdf_mongo_inspector");
+  assert.deepEqual(inspector.roles, [{ role: identity.roleName, db: "admin" }]);
+  assert.match(result.output.join("\n"), /Identidad creada: pdf_async_processing en contract_async/);
+  const asyncUser = result.users.find(({ user }) => user === "pdf_async_processing");
+  assert.deepEqual(asyncUser.roles, [{
+    role: matrix.identities.async_processing.roleName,
+    db: "contract_async",
+  }]);
+});
+
+test("restore validation identity is separate and read-only on isolated restore database", () => {
+  const validation = matrix.identities.restore_validation;
+  assert.notEqual(validation.users[0], matrix.identities.restore.users[0]);
+  assert.ok(validation.privileges.every(({ actions }) =>
+    actions.every((action) => ["find", "listCollections", "listIndexes"].includes(action)),
+  ));
+
+  const result = runProvisioner();
+  assert.match(result.output.join("\n"), /Provisionamiento completo/);
+  const validator = result.users.find(({ user }) => user === validation.users[0]);
+  assert.deepEqual(validator.roles, [{
+    role: validation.roleName,
+    db: "contract_restore",
+  }]);
+});
+
+test("provisioner rejects any inspector privilege beyond cluster inprog", () => {
+  const altered = structuredClone(matrix);
+  altered.identities.inspector.privileges[0].actions.push("killAnyOperation");
   const result = runProvisioner({ roleMatrix: altered });
   assert.equal(result.exitCode, 1);
   assert.equal(result.mutations.length, 0);
@@ -253,7 +310,10 @@ test("provisioner keeps earlier safe creations when later creation fails", () =>
       pdf_ms3_app: secret,
       pdf_mongo_backup: "backup-fixture-secret-123456",
       pdf_mongo_restore: "restore-fixture-secret-123456",
+      pdf_mongo_restore_validation: "restore-validation-fixture-secret-123456",
       pdf_ms3_test: "testing-fixture-secret-123456",
+      pdf_async_processing: "async-fixture-secret-123456",
+      pdf_mongo_inspector: "inspector-fixture-secret-123456",
     },
     failCreateUser: "pdf_ms3_test",
   });

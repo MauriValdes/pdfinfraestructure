@@ -80,3 +80,63 @@ def test_probe_rejects_unapproved_operations_without_mongo_mutations():
         "kind": "unexpected_mongo_error",
         "error": "UnsupportedOperation",
     }
+
+
+def test_census_uses_exclusive_inspector_credential_not_application_uri(monkeypatch):
+    probe = _probe_module()
+    selected = []
+
+    class Client:
+        def __init__(self, uri):
+            selected.append(uri)
+            self.admin = self
+
+        def command(self, command):
+            assert command == {"currentOp": 1, "$all": True}
+            return {"ok": 1, "inprog": []}
+
+        def close(self):
+            pass
+
+    monkeypatch.setenv("MONGO_URL", "mongodb://app:app-secret@db:27017/app")
+    monkeypatch.setenv(
+        "MONGO_INSPECTOR_URL",
+        "mongodb://inspector:inspector-secret@db:27017/admin?authSource=admin",
+    )
+    monkeypatch.setattr(probe, "_client", lambda uri=None: Client(uri))
+
+    result = probe.probe_once("census")
+
+    assert result["ok"] is True
+    assert selected == [
+        "mongodb://inspector:inspector-secret@db:27017/admin?authSource=admin"
+    ]
+
+
+def test_application_child_does_not_receive_inspector_credential(monkeypatch):
+    probe = _probe_module()
+    captured = {}
+
+    class Process:
+        def __init__(self, command, **kwargs):
+            captured[tuple(command)] = kwargs
+            self.pid = len(captured)
+
+        def poll(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def wait(self, **_kwargs):
+            return 0
+
+    monkeypatch.setenv("MONGO_INSPECTOR_URL", "mongodb://inspector:secret@db/admin")
+    monkeypatch.setattr(probe.subprocess, "Popen", Process)
+    monkeypatch.setattr(probe, "_wait_ready", lambda: None)
+
+    result = probe._supervise(["application"])
+
+    assert result == 0
+    application = captured[("application",)]
+    assert "MONGO_INSPECTOR_URL" not in application["env"]
