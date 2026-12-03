@@ -380,7 +380,7 @@ def test_recover_mongo_retries_failed_offline_probes_until_connected(
     ],
 )
 def test_recover_mongo_deadline_preserves_last_sanitized_probe_category(
-    tmp_path, monkeypatch, category, error_type
+    tmp_path, monkeypatch, caplog, category, error_type
 ):
     from scripts.mongo_network_isolation import ProbeFailure
 
@@ -400,8 +400,10 @@ def test_recover_mongo_deadline_preserves_last_sanitized_probe_category(
 
     message = str(raised.value)
     assert f"last_probe_category={category}" in message
+    assert f"last_probe_category={category}" in caplog.text
     if error_type:
         assert f"last_probe_error_type={error_type}" in message
+        assert f"last_probe_error_type={error_type}" in caplog.text
     else:
         assert "last_probe_error_type=" not in message
     assert len(probe_calls) == 2

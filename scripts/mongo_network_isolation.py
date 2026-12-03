@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -25,6 +26,7 @@ from urllib.parse import unquote, urlsplit
 
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 _CONTAINER_ID = re.compile(r"^[0-9a-f]{12,64}$", re.IGNORECASE)
+_LOGGER = logging.getLogger(__name__)
 _CONNECTIVITY_ERRORS = {
     "AutoReconnect",
     "ConnectionFailure",
@@ -1115,6 +1117,9 @@ class MongoNetworkIsolationAdapter:
                         "; last_probe_error_type="
                         f"{last_probe_failure.error_type}"
                     )
+            _LOGGER.error(
+                "MongoDB startup recovery deadline exceeded; %s", diagnostic
+            )
             raise IsolationError(
                 "MongoDB did not complete startup recovery before deadline; "
                 f"{diagnostic}"
