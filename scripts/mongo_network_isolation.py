@@ -1728,9 +1728,25 @@ class MongoNetworkIsolationAdapter:
         host: str | None = None,
         persistent: bool = False,
     ) -> dict:
+        exec_args = ["exec", "-T"]
+        runner_env = getattr(self.runner, "env", {})
+        if (
+            service == self.target.offline_service
+            and isinstance(runner_env, Mapping)
+            and isinstance(runner_env.get("MONGO_URI"), str)
+            and runner_env["MONGO_URI"]
+        ):
+            # Pass the configured backup URI from Docker CLI's environment;
+            # never expose credentials in the argv shown by process listings.
+            exec_args.extend(("--env", "MONGO_URI"))
         if persistent:
             argv = self._compose(
-                "exec", "-T", service, *self.target.probe_command, "ctl", operation, label
+                *exec_args,
+                service,
+                *self.target.probe_command,
+                "ctl",
+                operation,
+                label,
             )
         else:
             args = [
@@ -1741,7 +1757,7 @@ class MongoNetworkIsolationAdapter:
             ]
             if host is not None:
                 args.append(host)
-            argv = self._compose("exec", "-T", service, *args)
+            argv = self._compose(*exec_args, service, *args)
         output = await self._run(argv)
         try:
             result = json.loads(output)

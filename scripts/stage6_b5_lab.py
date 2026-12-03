@@ -908,8 +908,13 @@ async def recover_interrupted_b52_a2(
     maintenance = importlib.import_module(
         "src.maintenance.offline_maintenance"
     )
+    source_env = _read_env(STATE / "source.env")
     runner = DockerCommandRunner(
-        env={**os.environ, "DOCKER_HOST": DOCKER_HOST}
+        env={
+            **os.environ,
+            "DOCKER_HOST": DOCKER_HOST,
+            "MONGO_URI": source_env["STAGE6_BACKUP_URI"],
+        }
     )
     config = _source_isolation_config()
 
@@ -1087,7 +1092,11 @@ def build_b52_operations(*, operator_uid=None, operator_gid=None):
         _b52_runtime_configuration()
     )
     runner = DockerCommandRunner(
-        env={**os.environ, "DOCKER_HOST": DOCKER_HOST}
+        env={
+            **os.environ,
+            "DOCKER_HOST": DOCKER_HOST,
+            "MONGO_URI": backup_config.request.uri,
+        }
     )
     env_file = STATE / "target.env"
     context_env = CONTEXT_ENV

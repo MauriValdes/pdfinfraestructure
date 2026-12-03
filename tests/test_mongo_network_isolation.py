@@ -528,6 +528,34 @@ def test_interrupted_topology_restore_requires_recovery_gate_and_verifies_all_ro
     ]
 
 
+def test_offline_probe_inherits_configured_mongo_uri_without_argv_secret(tmp_path):
+    target = make_target(tmp_path)
+    runner = FakeRunner('{"ok":true,"kind":"connected"}')
+    backup_uri = "mongodb://backup:secret-value@mongo:27017/lab?authSource=lab"
+    runner.env = {"MONGO_URI": backup_uri}
+    adapter = MongoNetworkIsolationAdapter(target, runner=runner)
+
+    result = asyncio.run(
+        adapter._require_probe(
+            target.offline_service,
+            "ping",
+            "offline-readiness",
+            expected="connected",
+        )
+    )
+
+    assert result == {"ok": True, "kind": "connected", "error": None}
+    argv = runner.commands[0][0]
+    assert (
+        "exec",
+        "-T",
+        "--env",
+        "MONGO_URI",
+        target.offline_service,
+    ) == tuple(argv[argv.index("exec") : argv.index("exec") + 5])
+    assert backup_uri not in argv
+
+
 def test_preconditions_match_controller_pre_and_post_drain_phase(tmp_path, monkeypatch):
     target = make_target(tmp_path)
     adapter = MongoNetworkIsolationAdapter(target, runner=FakeRunner())
