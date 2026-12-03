@@ -4,8 +4,8 @@ set -eu
 SUDO=/usr/bin/sudo
 HELPER=/usr/local/libexec/pdfinfra-b52-docker
 
-if [ "${1-}" = "exec" ] && [ "${2-}" = "-T" ] &&
-   [ "${3-}" = "--env" ] && [ "${4-}" = "MONGO_URI" ]; then
+if [ "${1-}" = "exec" ] && [ "${2-}" = "--env" ] &&
+   [ "${3-}" = "MONGO_URI" ]; then
     [ -n "${MONGO_URI:-}" ] || {
         echo "B5.2 offline probe requires MONGO_URI" >&2
         exit 64

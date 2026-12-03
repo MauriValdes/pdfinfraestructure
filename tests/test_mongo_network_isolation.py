@@ -747,7 +747,6 @@ def test_offline_probe_uri_reaches_exec_environment_not_argv_or_logs(
     assert tuple(argv) == (
         "docker",
         "exec",
-        "-T",
         "--env",
         "MONGO_URI",
         "a" * 64,

@@ -22,18 +22,17 @@ run_docker() {
 
 if [ "${1-}" = "--offline-probe-secret" ]; then
     shift
-    [ "$#" -eq 10 ] || [ "$#" -eq 11 ] || reject
+    [ "$#" -eq 9 ] || [ "$#" -eq 10 ] || reject
     [ "$1" = "exec" ] &&
-        [ "$2" = "-T" ] &&
-        [ "$3" = "--env" ] &&
-        [ "$4" = "MONGO_URI" ] &&
-        [ "$6" = "python" ] &&
-        [ "$7" = "/lab/probe.py" ] &&
-        [ "$8" = "once" ] &&
-        [ "$9" = "ping" ] || reject
+        [ "$2" = "--env" ] &&
+        [ "$3" = "MONGO_URI" ] &&
+        [ "$5" = "python" ] &&
+        [ "$6" = "/lab/probe.py" ] &&
+        [ "$7" = "once" ] &&
+        [ "$8" = "ping" ] || reject
 
-    container_id=$5
-    label=${10}
+    container_id=$4
+    label=$9
     case "$container_id" in
         ''|*[!0-9a-f]*) reject ;;
     esac
@@ -85,11 +84,11 @@ EOF
         "$OFFLINE_NETWORK") || reject
     [ "$network_identity" = "true|$SOURCE_PROJECT" ] || reject
 
-    if [ "$#" -eq 11 ]; then
+    if [ "$#" -eq 10 ]; then
         mongo_ip=$(run_docker inspect --format \
             "{{(index .NetworkSettings.Networks \"$OFFLINE_NETWORK\").IPAddress}}" \
             "$mongo_full_id") || reject
-        [ -n "$mongo_ip" ] && [ "${11}" = "$mongo_ip" ] || reject
+        [ -n "$mongo_ip" ] && [ "${10}" = "$mongo_ip" ] || reject
     fi
 
     # Read the one-use secret only after command, container, project, health,

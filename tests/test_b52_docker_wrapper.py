@@ -66,6 +66,9 @@ elif argv and argv[0] == "inspect":
         raise SystemExit(64)
 elif argv and argv[0] == "exec":
     save_exec()
+    if "-T" in argv:
+        sys.stderr.write("docker exec: unknown flag: -T\n")
+        raise SystemExit(125)
     print("probe-ok")
 else:
     save_exec()
@@ -135,7 +138,6 @@ def test_offline_probe_passes_only_uri_through_minimal_environment(wrapper_harne
     result = _invoke(
         cli,
         "exec",
-        "-T",
         "--env",
         "MONGO_URI",
         CONTAINER_ID,
@@ -159,13 +161,34 @@ def test_offline_probe_passes_only_uri_through_minimal_environment(wrapper_harne
     assert URI not in result.stderr
 
 
-def test_offline_probe_host_must_match_preflight_mongo_ip(wrapper_harness):
+def test_legacy_compose_exec_t_form_is_rejected_before_docker(wrapper_harness):
     cli, record = wrapper_harness
 
     result = _invoke(
         cli,
         "exec",
         "-T",
+        "--env",
+        "MONGO_URI",
+        CONTAINER_ID,
+        "python",
+        "/lab/probe.py",
+        "once",
+        "ping",
+        "legacy-compose-exec-a1b2c3d4",
+    )
+
+    assert result.returncode == 64
+    assert not record.exists()
+    assert URI not in result.stdout + result.stderr
+
+
+def test_offline_probe_host_must_match_preflight_mongo_ip(wrapper_harness):
+    cli, record = wrapper_harness
+
+    result = _invoke(
+        cli,
+        "exec",
         "--env",
         "MONGO_URI",
         CONTAINER_ID,
@@ -188,7 +211,6 @@ def test_offline_probe_accepts_verified_mongo_ip(wrapper_harness):
     result = _invoke(
         cli,
         "exec",
-        "-T",
         "--env",
         "MONGO_URI",
         CONTAINER_ID,
@@ -212,7 +234,6 @@ def test_missing_uri_fails_closed_before_sudo(wrapper_harness):
     result = _invoke(
         cli,
         "exec",
-        "-T",
         "--env",
         "MONGO_URI",
         CONTAINER_ID,
@@ -279,7 +300,6 @@ def test_probe_wrapper_rejects_wrong_container_project(wrapper_harness, tmp_path
     result = _invoke(
         wrong_cli,
         "exec",
-        "-T",
         "--env",
         "MONGO_URI",
         CONTAINER_ID,
