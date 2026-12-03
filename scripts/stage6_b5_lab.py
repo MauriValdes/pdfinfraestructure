@@ -882,11 +882,108 @@ def _load_interrupted_a2_recovery_evidence(path: Path) -> tuple[dict, dict]:
 
 
 def _load_aborted_a2_recovery_checkpoint(path: Path) -> tuple[dict, dict]:
-    """Bind the known fresh A2 abort to its ambiguous terminal event and lock."""
+    """Bind fresh read-only evidence to the latest terminal ambiguous A2 run."""
+    import hashlib
     import importlib
+    import re
     import sys
 
-    _, expected = _load_interrupted_a2_recovery_evidence(path)
+    raw = path.read_bytes()
+    try:
+        document = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("aborted A2 recovery evidence is invalid") from error
+    journal_evidence = document.get("journal")
+    evidence_records = (
+        journal_evidence.get("records")
+        if isinstance(journal_evidence, dict)
+        else None
+    )
+    resources = document.get("resources")
+    mongo = resources.get("mongo") if isinstance(resources, dict) else None
+    writer = resources.get("writer") if isinstance(resources, dict) else None
+    restart_probe = (
+        resources.get("restart_probe") if isinstance(resources, dict) else None
+    )
+    networks = resources.get("networks") if isinstance(resources, dict) else None
+    lock_evidence = document.get("lock")
+    if (
+        document.get("read_only") is not True
+        or document.get("simulated") is not False
+        or not isinstance(journal_evidence, dict)
+        or not isinstance(journal_evidence.get("run_id"), str)
+        or not isinstance(evidence_records, list)
+        or len(evidence_records) < 3
+        or not isinstance(lock_evidence, dict)
+        or lock_evidence.get("state") != "released"
+        or type(lock_evidence.get("pid")) is not int
+        or lock_evidence["pid"] <= 0
+        or not all(
+            isinstance(item, dict)
+            for item in (mongo, writer, restart_probe, networks)
+        )
+    ):
+        raise RuntimeError("fresh read-only evidence does not identify an aborted A2")
+
+    started, terminal, aborted = evidence_records[-3:]
+    run_id = journal_evidence["run_id"]
+    valid_hash = lambda item: isinstance(item, str) and re.fullmatch(
+        r"[0-9a-f]{64}", item
+    )
+    if (
+        any(
+            item.get("run_id") != run_id
+            or isinstance(item.get("sequence"), bool)
+            or not isinstance(item.get("sequence"), int)
+            or not valid_hash(item.get("hash"))
+            for item in (started, terminal, aborted)
+        )
+        or terminal["sequence"] != started["sequence"] + 1
+        or aborted["sequence"] != terminal["sequence"] + 1
+        or terminal.get("previous_hash") != started.get("hash")
+        or aborted.get("previous_hash") != terminal.get("hash")
+        or started.get("event") != "operation_started"
+        or started.get("phase") != "mongo_recovered"
+        or started.get("operation") != "recover_mongo"
+        or terminal.get("event") != "operation_outcome_ambiguous"
+        or terminal.get("phase") != started.get("phase")
+        or terminal.get("operation") != started.get("operation")
+        or terminal.get("error_type") != "IsolationError"
+        or aborted.get("event") != "run_aborted"
+    ):
+        raise RuntimeError("fresh evidence checkpoint is not an ambiguous recover_mongo abort")
+
+    mounts = mongo.get("mounts")
+    writer_ids = {
+        "writer": writer.get("id"),
+        "restart_probe": restart_probe.get("id"),
+    }
+    expected_restart_policies = {
+        "writer": writer.get("expected_restart_policy"),
+        "restart_probe": restart_probe.get("expected_restart_policy"),
+    }
+    if (
+        not isinstance(mongo.get("id"), str)
+        or not re.fullmatch(r"[0-9a-f]{12,64}", mongo["id"])
+        or any(
+            not isinstance(value, str)
+            or not re.fullmatch(r"[0-9a-f]{12,64}", value)
+            for value in writer_ids.values()
+        )
+        or not isinstance(mounts, dict)
+        or not isinstance(mounts.get("/data/db"), str)
+        or not isinstance(mounts.get("/data/configdb"), str)
+        or not isinstance(networks, dict)
+        or not all(
+            isinstance(networks.get(name), str)
+            and re.fullmatch(r"[0-9a-f]{64}", networks[name])
+            for name in ("writers", "control", "offline", "external")
+        )
+        or expected_restart_policies
+        != {"writer": "unless-stopped", "restart_probe": "unless-stopped"}
+    ):
+        raise RuntimeError("fresh aborted A2 evidence omits resource fingerprints")
+
     source = str(MS3_SOURCE.resolve())
     if source not in sys.path:
         sys.path.insert(0, source)
@@ -898,27 +995,73 @@ def _load_aborted_a2_recovery_checkpoint(path: Path) -> tuple[dict, dict]:
         (SHARED_STATE / "offline.lock").read_bytes()
     )
     checkpoint = {
-        "run_id": "29dd02e9-9ab8-454c-beca-c666646ebaf8",
-        "sequence": 63,
-        "hash": "d3c6275f1e7c21e3a941359723d8a654f95b79e68cec399d61e2e546ce96dd3e",
-        "terminal_sequence": 64,
-        "terminal_hash": "ba3adbe3410ad1ac6f2d6bf76cae0c3971016c02f2eb0d18805de328955ad559",
-        "abort_sequence": 65,
-        "abort_hash": "7f009f4ed7b8cb56db18a00cb457e036916716d6c71ffd973f447efae94181d3",
+        "run_id": run_id,
+        "sequence": started["sequence"],
+        "hash": started["hash"],
+        "terminal_sequence": terminal["sequence"],
+        "terminal_hash": terminal["hash"],
+        "abort_sequence": aborted["sequence"],
+        "abort_hash": aborted["hash"],
     }
     if (
         not isinstance(lock_state, dict)
         or lock_state.get("state") != "released"
-        or type(lock_state.get("pid")) is not int
-        or lock_state["pid"] <= 0
+        or lock_state.get("pid") != lock_evidence["pid"]
         or not records
         or records[-1].get("sequence") != checkpoint["abort_sequence"]
     ):
-        raise RuntimeError("current lock or journal is not the reviewed aborted A2 state")
+        raise RuntimeError("current lock or journal differs from fresh aborted A2 evidence")
     checkpoint["owner_pid"] = lock_state["pid"]
     from scripts.b52_recovery import B52AbortedA2Recovery
 
     B52AbortedA2Recovery._validate_aborted_checkpoint(records, checkpoint)
+    evidence_tail = [
+        {
+            key: record.get(key)
+            for key in (
+                "sequence",
+                "run_id",
+                "event",
+                "phase",
+                "operation",
+                "error_type",
+                "hash",
+                "previous_hash",
+            )
+        }
+        for record in (started, terminal, aborted)
+    ]
+    current_tail = [
+        {
+            key: record.get(key)
+            for key in (
+                "sequence",
+                "run_id",
+                "event",
+                "phase",
+                "operation",
+                "error_type",
+                "hash",
+                "previous_hash",
+            )
+        }
+        for record in records[-3:]
+    ]
+    if evidence_tail != current_tail:
+        raise RuntimeError("journal checkpoint does not match fresh recovery evidence")
+
+    expected = {
+        "mongo_container_id": mongo["id"],
+        "writer_container_ids": writer_ids,
+        "network_ids": {
+            name: networks[name]
+            for name in ("writers", "control", "offline", "external")
+        },
+        "mongo_data_volume": mounts["/data/db"],
+        "mongo_configdb_volume": mounts["/data/configdb"],
+        "writer_restart_policies": expected_restart_policies,
+        "evidence_sha256": hashlib.sha256(raw).hexdigest(),
+    }
     return checkpoint, expected
 
 

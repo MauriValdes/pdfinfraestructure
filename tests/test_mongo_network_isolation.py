@@ -428,9 +428,12 @@ def test_recover_mongo_deadline_preserves_last_sanitized_probe_category(
 def test_offline_probe_failures_have_sanitized_categories(
     tmp_path, response, category
 ):
+    runner = FakeRunner(response)
+    runner.env = {"MONGO_URI": "mongodb://backup:private@mongo:27017/lab"}
     adapter = MongoNetworkIsolationAdapter(
-        make_target(tmp_path), runner=FakeRunner(response)
+        make_target(tmp_path), runner=runner
     )
+    adapter._resource_ids[adapter.target.offline_service] = "a" * 64
 
     with pytest.raises(IsolationError) as raised:
         asyncio.run(
@@ -450,10 +453,10 @@ def test_offline_probe_execution_failure_is_categorized_without_error_text(tmp_p
     from scripts.mongo_network_isolation import DockerCommandError
 
     uri = "mongodb://backup:private-password@mongo:27017/lab"
-    adapter = MongoNetworkIsolationAdapter(
-        make_target(tmp_path),
-        runner=FakeRunner(DockerCommandError(f"failed to run {uri}")),
-    )
+    runner = FakeRunner(DockerCommandError(f"failed to run {uri}"))
+    runner.env = {"MONGO_URI": uri}
+    adapter = MongoNetworkIsolationAdapter(make_target(tmp_path), runner=runner)
+    adapter._resource_ids[adapter.target.offline_service] = "a" * 64
 
     with pytest.raises(IsolationError) as raised:
         asyncio.run(
@@ -728,6 +731,7 @@ def test_offline_probe_uri_reaches_exec_environment_not_argv_or_logs(
     )
     runner = DockerCommandRunner(env={"MONGO_URI": backup_uri})
     adapter = MongoNetworkIsolationAdapter(target, runner=runner)
+    adapter._resource_ids[target.offline_service] = "a" * 64
 
     result = asyncio.run(
         adapter._require_probe(
@@ -742,11 +746,10 @@ def test_offline_probe_uri_reaches_exec_environment_not_argv_or_logs(
     argv = captured["argv"]
     assert (
         "exec",
-        "-T",
         "--env",
         "MONGO_URI",
-        target.offline_service,
-    ) == tuple(argv[argv.index("exec") : argv.index("exec") + 5])
+        "a" * 64,
+    ) == tuple(argv[argv.index("exec") : argv.index("exec") + 4])
     assert backup_uri not in argv
     assert "secret-value" not in argv
     assert captured["env"]["MONGO_URI"] == backup_uri
@@ -1169,9 +1172,12 @@ def test_negative_probe_rejects_auth_config_success_and_malformed_results(
 
 def test_positive_probe_requires_a_real_success_result(tmp_path):
     target = make_target(tmp_path)
+    runner = FakeRunner(json.dumps({"ok": True, "kind": "connected"}))
+    runner.env = {"MONGO_URI": "mongodb://backup:private@mongo:27017/lab"}
     adapter = MongoNetworkIsolationAdapter(
-        target, runner=FakeRunner(json.dumps({"ok": True, "kind": "connected"}))
+        target, runner=runner
     )
+    adapter._resource_ids[target.offline_service] = "a" * 64
 
     response = asyncio.run(
         adapter._require_probe("offline_client", "ping", "positive", expected="connected")

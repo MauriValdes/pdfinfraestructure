@@ -412,14 +412,19 @@ def test_build_b52_operations_binds_restore_to_the_isolated_target_compose(
     monkeypatch.setattr(lab, "STATE", state)
     monkeypatch.setattr(lab, "CONTEXT_ENV", tmp_path / "context.env")
     monkeypatch.setattr(lab, "_compose", compose)
-    monkeypatch.setattr(lab, "_b52_runtime_configuration", lambda: (1, 2, 3))
+    backup_config = SimpleNamespace(
+        request=SimpleNamespace(uri="mongodb://backup:secret@mongo:27017/lab")
+    )
+    monkeypatch.setattr(
+        lab, "_b52_runtime_configuration", lambda: (1, 2, backup_config)
+    )
     monkeypatch.setattr(lab, "build_b52_target", lambda: target)
     monkeypatch.setattr(operations_module, "build_b5_restore_operations", build_restore)
 
     built = lab.build_b52_operations()
 
     assert built.target is target
-    assert built.backup_config == 3
+    assert built.backup_config is backup_config
     assert built.restore is not None
     assert len(calls) == 2
     assert all(call[2]["compose_file"] == lab.TARGET_COMPOSE for call in calls)
@@ -1500,33 +1505,59 @@ def test_aborted_a2_checkpoint_loader_pins_the_new_ambiguous_run_and_lock(
         "read_only": True,
         "simulated": False,
         "journal": {
-            "run_id": "dc36296d-7c3d-45ad-82cd-2960d1353cff",
+            "run_id": "1d2bb347-b0d6-4b4f-8e27-d61fd1b61b3c",
             "records": [
                 {
-                    "sequence": 36,
-                    "hash": "2d0ba67bbc633999f89c1fed52e6a0c88c18151b5cf94582040bb387d61ea480",
+                    "sequence": 90,
+                    "run_id": "1d2bb347-b0d6-4b4f-8e27-d61fd1b61b3c",
+                    "hash": "a89c38f0cd9df8920d304576fdecf8e8926f30fcbc73d6d6337d33bbfa39d5a0",
+                    "previous_hash": "a6d55c8eb403f4ef357a890667cd0428f339ab0e3b1ef11a34a15c4e4c64e834",
                     "event": "operation_started",
-                    "operation": "recover_mongo",
                     "phase": "mongo_recovered",
-                }
+                    "operation": "recover_mongo",
+                },
+                {
+                    "sequence": 91,
+                    "run_id": "1d2bb347-b0d6-4b4f-8e27-d61fd1b61b3c",
+                    "hash": "27d8aa952a66190d6d9f011cf3f470b4d057ea8f2a896ba194fa7a7f02aaa5eb",
+                    "previous_hash": "a89c38f0cd9df8920d304576fdecf8e8926f30fcbc73d6d6337d33bbfa39d5a0",
+                    "event": "operation_outcome_ambiguous",
+                    "phase": "mongo_recovered",
+                    "operation": "recover_mongo",
+                    "error_type": "IsolationError",
+                },
+                {
+                    "sequence": 92,
+                    "run_id": "1d2bb347-b0d6-4b4f-8e27-d61fd1b61b3c",
+                    "hash": "c1bd9cb4917601d88e92f3325e8c10e0bf9f5cbe4471a958f7af8714504d9be3",
+                    "previous_hash": "27d8aa952a66190d6d9f011cf3f470b4d057ea8f2a896ba194fa7a7f02aaa5eb",
+                    "event": "run_aborted",
+                    "phase": "aborted",
+                },
             ],
         },
-        "lock": {"state": "active", "pid": 693233},
+        "lock": {"state": "released", "pid": 1010890},
         "resources": {
             "mongo": {
-                "id": "mongo-id",
+                "id": "a" * 64,
                 "mounts": {
                     "/data/db": "mongo-data",
                     "/data/configdb": "configdb-volume",
                 },
             },
-            "writer": {"id": "writer-id"},
-            "restart_probe": {"id": "restart-probe-id"},
+            "writer": {
+                "id": "b" * 64,
+                "expected_restart_policy": "unless-stopped",
+            },
+            "restart_probe": {
+                "id": "c" * 64,
+                "expected_restart_policy": "unless-stopped",
+            },
             "networks": {
-                "writers": "writers-network",
-                "control": "control-network",
-                "offline": "offline-network",
-                "external": "external-network",
+                "writers": "1" * 64,
+                "control": "2" * 64,
+                "offline": "3" * 64,
+                "external": "4" * 64,
             },
         },
     }
@@ -1537,39 +1568,36 @@ def test_aborted_a2_checkpoint_loader_pins_the_new_ambiguous_run_and_lock(
     (shared / "offline.lock").write_text("released", encoding="utf-8")
     records = [
         {
-            "sequence": 42,
-            "run_id": "29dd02e9-9ab8-454c-beca-c666646ebaf8",
-            "event": "run_started",
-            "phase": "preflight",
-            "hash": "2" * 64,
-        },
-        {
-            "sequence": 63,
-            "run_id": "29dd02e9-9ab8-454c-beca-c666646ebaf8",
+            "sequence": 90,
+            "run_id": "1d2bb347-b0d6-4b4f-8e27-d61fd1b61b3c",
             "event": "operation_started",
             "phase": "mongo_recovered",
             "operation": "recover_mongo",
-            "hash": "d3c6275f1e7c21e3a941359723d8a654f95b79e68cec399d61e2e546ce96dd3e",
+            "hash": "a89c38f0cd9df8920d304576fdecf8e8926f30fcbc73d6d6337d33bbfa39d5a0",
+            "previous_hash": "a6d55c8eb403f4ef357a890667cd0428f339ab0e3b1ef11a34a15c4e4c64e834",
         },
         {
-            "sequence": 64,
-            "run_id": "29dd02e9-9ab8-454c-beca-c666646ebaf8",
+            "sequence": 91,
+            "run_id": "1d2bb347-b0d6-4b4f-8e27-d61fd1b61b3c",
             "event": "operation_outcome_ambiguous",
             "phase": "mongo_recovered",
             "operation": "recover_mongo",
-            "hash": "ba3adbe3410ad1ac6f2d6bf76cae0c3971016c02f2eb0d18805de328955ad559",
+            "error_type": "IsolationError",
+            "hash": "27d8aa952a66190d6d9f011cf3f470b4d057ea8f2a896ba194fa7a7f02aaa5eb",
+            "previous_hash": "a89c38f0cd9df8920d304576fdecf8e8926f30fcbc73d6d6337d33bbfa39d5a0",
         },
         {
-            "sequence": 65,
-            "run_id": "29dd02e9-9ab8-454c-beca-c666646ebaf8",
+            "sequence": 92,
+            "run_id": "1d2bb347-b0d6-4b4f-8e27-d61fd1b61b3c",
             "event": "run_aborted",
             "phase": "aborted",
-            "hash": "7f009f4ed7b8cb56db18a00cb457e036916716d6c71ffd973f447efae94181d3",
+            "hash": "c1bd9cb4917601d88e92f3325e8c10e0bf9f5cbe4471a958f7af8714504d9be3",
+            "previous_hash": "27d8aa952a66190d6d9f011cf3f470b4d057ea8f2a896ba194fa7a7f02aaa5eb",
         },
     ]
     fake_maintenance = SimpleNamespace(
         read_journal=lambda _path: records,
-        _read_lock_state=lambda _data: {"state": "released", "pid": 861358},
+        _read_lock_state=lambda _data: {"state": "released", "pid": 1010890},
     )
     original_import = importlib.import_module
 
@@ -1588,16 +1616,16 @@ def test_aborted_a2_checkpoint_loader_pins_the_new_ambiguous_run_and_lock(
     )
 
     assert checkpoint == {
-        "run_id": "29dd02e9-9ab8-454c-beca-c666646ebaf8",
-        "sequence": 63,
-        "hash": "d3c6275f1e7c21e3a941359723d8a654f95b79e68cec399d61e2e546ce96dd3e",
-        "terminal_sequence": 64,
-        "terminal_hash": "ba3adbe3410ad1ac6f2d6bf76cae0c3971016c02f2eb0d18805de328955ad559",
-        "abort_sequence": 65,
-        "abort_hash": "7f009f4ed7b8cb56db18a00cb457e036916716d6c71ffd973f447efae94181d3",
-        "owner_pid": 861358,
+        "run_id": "1d2bb347-b0d6-4b4f-8e27-d61fd1b61b3c",
+        "sequence": 90,
+        "hash": "a89c38f0cd9df8920d304576fdecf8e8926f30fcbc73d6d6337d33bbfa39d5a0",
+        "terminal_sequence": 91,
+        "terminal_hash": "27d8aa952a66190d6d9f011cf3f470b4d057ea8f2a896ba194fa7a7f02aaa5eb",
+        "abort_sequence": 92,
+        "abort_hash": "c1bd9cb4917601d88e92f3325e8c10e0bf9f5cbe4471a958f7af8714504d9be3",
+        "owner_pid": 1010890,
     }
-    assert expected["mongo_container_id"] == "mongo-id"
+    assert expected["mongo_container_id"] == "a" * 64
     assert expected["evidence_sha256"]
 
     records[-1]["hash"] = "f" * 64

@@ -1808,24 +1808,8 @@ class MongoNetworkIsolationAdapter:
     ) -> dict:
         exec_args = ["exec", "-T"]
         runner_env = getattr(self.runner, "env", {})
-        if (
-            service == self.target.offline_service
-            and isinstance(runner_env, Mapping)
-            and isinstance(runner_env.get("MONGO_URI"), str)
-            and runner_env["MONGO_URI"]
-        ):
-            # Pass the configured backup URI from Docker CLI's environment;
-            # never expose credentials in the argv shown by process listings.
-            exec_args.extend(("--env", "MONGO_URI"))
         if persistent:
-            argv = self._compose(
-                *exec_args,
-                service,
-                *self.target.probe_command,
-                "ctl",
-                operation,
-                label,
-            )
+            args = [*self.target.probe_command, "ctl", operation, label]
         else:
             args = [
                 *self.target.probe_command,
@@ -1835,6 +1819,34 @@ class MongoNetworkIsolationAdapter:
             ]
             if host is not None:
                 args.append(host)
+        if service == self.target.offline_service:
+            if (
+                not isinstance(runner_env, Mapping)
+                or not isinstance(runner_env.get("MONGO_URI"), str)
+                or not runner_env["MONGO_URI"]
+            ):
+                raise ProbeFailure(
+                    "authentication", error_type="ConfigurationError"
+                )
+            container_id = self._resource_ids.get(service)
+            if not isinstance(container_id, str) or not _CONTAINER_ID.fullmatch(
+                container_id
+            ):
+                raise IsolationError(
+                    "offline probe requires a preflight-bound container identity"
+                )
+            # Docker CLI supports importing a named host variable for `exec`;
+            # Compose's exec --env NAME instead removed it from the child env.
+            # The URI stays in the runner environment, never in argv.
+            argv = [
+                "docker",
+                "exec",
+                "--env",
+                "MONGO_URI",
+                container_id,
+                *args,
+            ]
+        else:
             argv = self._compose(*exec_args, service, *args)
         try:
             output = await self._run(argv)
