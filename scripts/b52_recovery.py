@@ -422,6 +422,201 @@ class B52InterruptedA2Recovery:
         os.fsync(fd)
 
 
+class B52AbortedA2Recovery(B52InterruptedA2Recovery):
+    """Recover infrastructure after a fresh A2 run ended ambiguously.
+
+    Unlike an interrupted stale-active lock, this case starts from the
+    released lock history written by OfflineMaintenance. It reacquires the
+    standard operator lock before inspection/restoration, accepts only the
+    reviewed terminal ``recover_mongo`` ambiguity plus ``run_aborted``, and
+    never retries that operation.
+    """
+
+    RECOVERY_CONFIRMATION = "I_APPROVE_B52_ABORTED_A2_TOPOLOGY_RECOVERY"
+
+    def __init__(self, *args, operator_lock_factory, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.operator_lock_factory = operator_lock_factory
+
+    async def execute_after_abort(
+        self,
+        *,
+        checkpoint: dict,
+        expected: dict,
+        operator_confirmation: str,
+        inspect: Callable,
+        restore: Callable,
+    ) -> dict:
+        if operator_confirmation != self.RECOVERY_CONFIRMATION:
+            raise PermissionError("explicit aborted-A2 recovery approval required")
+        self._validate_checkpoint_shape(checkpoint, expected)
+        if not callable(inspect) or not callable(restore):
+            raise TypeError("read-only inspection and explicit restore callbacks are required")
+
+        prior_lock = self.read_lock_state(self.lock_path.read_bytes())
+        if (
+            not isinstance(prior_lock, dict)
+            or prior_lock.get("state") != "released"
+            or prior_lock.get("pid") != checkpoint["owner_pid"]
+        ):
+            raise RuntimeError("released lock does not match the reviewed aborted A2")
+        if self.process_exists(checkpoint["owner_pid"]):
+            raise RuntimeError("previous A2 process is still present")
+        active_runs = self.find_a2_processes()
+        if active_runs:
+            raise RuntimeError("a prior A2 process is still present")
+
+        lock = self.operator_lock_factory(self.lock_path)
+        owned = False
+        retained = False
+        recovery_checkpoint = None
+        try:
+            lock.acquire()
+            owned = True
+            lock.assert_owned()
+            lock.bind_recovery_context(self.journal_path, checkpoint["run_id"])
+
+            records = self.read_journal(self.journal_path)
+            self._validate_aborted_checkpoint(records, checkpoint)
+            before = self._require_before_evidence(await inspect(), expected)
+            journal = self.journal_factory(self.journal_path)
+            journal.append(
+                checkpoint["run_id"],
+                self.phase_reconcile,
+                "operator_infrastructure_recovery_started",
+                interrupted_sequence=checkpoint["sequence"],
+                interrupted_hash=checkpoint["hash"],
+                terminal_sequence=checkpoint["terminal_sequence"],
+                terminal_hash=checkpoint["terminal_hash"],
+                evidence_sha256=expected["evidence_sha256"],
+                decision="restore_initial_topology_without_retry",
+                pre_recovery_evidence=before,
+            )
+            try:
+                after = self._require_after_evidence(await restore(before), expected)
+            except BaseException as error:
+                journal.append(
+                    checkpoint["run_id"],
+                    self.phase_reconcile,
+                    "operator_infrastructure_recovery_failed",
+                    interrupted_sequence=checkpoint["sequence"],
+                    interrupted_hash=checkpoint["hash"],
+                    terminal_sequence=checkpoint["terminal_sequence"],
+                    terminal_hash=checkpoint["terminal_hash"],
+                    evidence_sha256=expected["evidence_sha256"],
+                    error_type=type(error).__name__,
+                )
+                lock.retain_for_recovery()
+                retained = True
+                owned = False
+                raise
+
+            journal.append(
+                checkpoint["run_id"],
+                self.phase_reconcile,
+                "operator_infrastructure_recovery_completed",
+                interrupted_sequence=checkpoint["sequence"],
+                interrupted_hash=checkpoint["hash"],
+                terminal_sequence=checkpoint["terminal_sequence"],
+                terminal_hash=checkpoint["terminal_hash"],
+                evidence_sha256=expected["evidence_sha256"],
+                pre_recovery_evidence=before,
+                post_recovery_evidence=after,
+            )
+            final_records = self.read_journal(self.journal_path)
+            tail = final_records[-1]
+            if tail.get("run_id") != checkpoint["run_id"]:
+                raise RuntimeError("recovery journal tail changed to another run")
+            recovery_checkpoint = {
+                "recovery_journal_path": str(self.journal_path),
+                "recovery_run_id": checkpoint["run_id"],
+                "recovery_journal_sequence": tail["sequence"],
+                "recovery_journal_hash": tail["hash"],
+            }
+            lock.retain_for_recovery()
+            retained = True
+            owned = False
+        except BaseException:
+            if owned and not retained:
+                lock.retain_for_recovery()
+                retained = True
+            raise
+
+        self.recover_explicitly(
+            self.lock_path,
+            self.journal_path,
+            operator_confirmation=self.lock_recovery_confirmation,
+        )
+        released = self.read_lock_state(self.lock_path.read_bytes())
+        if not isinstance(released, dict) or released.get("state") != "released":
+            raise RuntimeError("explicit lock recovery did not produce released state")
+        return {
+            "topology_verified": True,
+            "journal_checkpoint": recovery_checkpoint,
+            "lock_state": "released",
+            "recover_mongo_outcome": "ambiguous_not_successful",
+        }
+
+    @staticmethod
+    def _validate_aborted_checkpoint(records, checkpoint):
+        started = next(
+            (
+                item for item in records
+                if item.get("sequence") == checkpoint["sequence"]
+            ),
+            None,
+        )
+        terminal = next(
+            (
+                item for item in records
+                if item.get("sequence") == checkpoint["terminal_sequence"]
+            ),
+            None,
+        )
+        aborted = next(
+            (
+                item for item in records
+                if item.get("sequence") == checkpoint["abort_sequence"]
+            ),
+            None,
+        )
+        if (
+            started is None
+            or started.get("run_id") != checkpoint["run_id"]
+            or started.get("hash") != checkpoint["hash"]
+            or started.get("event") != "operation_started"
+            or started.get("phase") != "mongo_recovered"
+            or started.get("operation") != "recover_mongo"
+            or terminal is None
+            or terminal.get("run_id") != checkpoint["run_id"]
+            or terminal.get("hash") != checkpoint["terminal_hash"]
+            or terminal.get("event") != "operation_outcome_ambiguous"
+            or terminal.get("phase") != started["phase"]
+            or terminal.get("operation") != started["operation"]
+            or aborted is None
+            or aborted.get("run_id") != checkpoint["run_id"]
+            or aborted.get("hash") != checkpoint["abort_hash"]
+            or aborted.get("event") != "run_aborted"
+            or not records
+            or records[-1].get("sequence") != checkpoint["abort_sequence"]
+        ):
+            raise RuntimeError("terminal abort checkpoint does not match this recover_mongo run")
+        run_records = [
+            record for record in records
+            if record.get("run_id") == checkpoint["run_id"]
+        ]
+        if any(
+            record.get("event") in {
+                "offline_inventory_completed",
+                "candidate_approval_granted",
+                "candidate_action_result",
+                "candidate_operation_result",
+            }
+            for record in run_records
+        ):
+            raise RuntimeError("aborted A2 run contains candidate activity")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--timeout-seconds", type=float, default=B52_A2_SUPERVISOR_TIMEOUT_SECONDS)

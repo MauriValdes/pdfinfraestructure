@@ -12,6 +12,7 @@ import pytest
 from scripts.b52_recovery import (
     B52_A2_SUPERVISOR_GRACE_SECONDS,
     B52_A2_SUPERVISOR_TIMEOUT_SECONDS,
+    B52AbortedA2Recovery,
     B52InterruptedA2Recovery,
     supervise_process,
 )
@@ -110,6 +111,196 @@ def _journal_fixture():
             "hash": CHECKPOINT_HASH,
         },
     ]
+
+
+FAILED_RUN_ID = "29dd02e9-9ab8-454c-beca-c666646ebaf8"
+FAILED_START_HASH = "d3c6275f1e7c21e3a941359723d8a654f95b79e68cec399d61e2e546ce96dd3e"
+FAILED_AMBIGUOUS_HASH = "ba3adbe3410ad1ac6f2d6bf76cae0c3971016c02f2eb0d18805de328955ad559"
+FAILED_ABORT_HASH = "7f009f4ed7b8cb56db18a00cb457e036916716d6c71ffd973f447efae94181d3"
+FAILED_CHECKPOINT = {
+    "run_id": FAILED_RUN_ID,
+    "sequence": 63,
+    "hash": FAILED_START_HASH,
+    "owner_pid": 861358,
+    "terminal_sequence": 64,
+    "terminal_hash": FAILED_AMBIGUOUS_HASH,
+    "abort_sequence": 65,
+    "abort_hash": FAILED_ABORT_HASH,
+}
+
+
+def _failed_run_journal():
+    return [
+        {
+            "sequence": 42,
+            "run_id": FAILED_RUN_ID,
+            "event": "run_started",
+            "phase": "preflight",
+            "hash": "2" * 64,
+        },
+        {
+            "sequence": 63,
+            "run_id": FAILED_RUN_ID,
+            "event": "operation_started",
+            "phase": "mongo_recovered",
+            "operation": "recover_mongo",
+            "hash": FAILED_START_HASH,
+        },
+        {
+            "sequence": 64,
+            "run_id": FAILED_RUN_ID,
+            "event": "operation_outcome_ambiguous",
+            "phase": "mongo_recovered",
+            "operation": "recover_mongo",
+            "error_type": "IsolationError",
+            "hash": FAILED_AMBIGUOUS_HASH,
+        },
+        {
+            "sequence": 65,
+            "run_id": FAILED_RUN_ID,
+            "event": "run_aborted",
+            "phase": "aborted",
+            "hash": FAILED_ABORT_HASH,
+        },
+    ]
+
+
+def _aborted_coordinator(lock_path, journal_path, records, *, process_exists=None):
+    def read_journal(_path):
+        return records
+
+    def journal_factory(path):
+        return _Journal(path, records)
+
+    class FakeOperatorLock:
+        def __init__(self, path):
+            self.path = Path(path)
+            self.owned = False
+
+        def acquire(self):
+            state = _read_lock_state(self.path.read_bytes())
+            if state is None or state.get("state") != "released":
+                raise RuntimeError("not released before recovery")
+            self.owned = True
+            with self.path.open("a", encoding="utf-8") as stream:
+                stream.write(
+                    json.dumps(
+                        {
+                            "state": "active",
+                            "owner_token": "recovery-owner",
+                            "pid": os.getpid(),
+                            "timestamp": "2026-12-03T15:00:00+00:00",
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+
+        def assert_owned(self):
+            assert self.owned
+            assert _read_lock_state(self.path.read_bytes())["state"] == "active"
+
+        def bind_recovery_context(self, _journal_path, run_id):
+            assert run_id == FAILED_RUN_ID
+
+        def release(self):
+            self.owned = False
+            with self.path.open("a", encoding="utf-8") as stream:
+                stream.write(
+                    json.dumps(
+                        {
+                            "state": "released",
+                            "owner_token": None,
+                            "pid": os.getpid(),
+                            "timestamp": "2026-12-03T15:00:01+00:00",
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+
+        def retain_for_recovery(self):
+            self.owned = False
+            tail = records[-1]
+            with self.path.open("a", encoding="utf-8") as stream:
+                stream.write(
+                    json.dumps(
+                        {
+                            "state": "recovery_required",
+                            "owner_token": None,
+                            "pid": os.getpid(),
+                            "timestamp": "2026-12-03T15:00:02+00:00",
+                            "recovery_journal_path": str(Path(journal_path).resolve()),
+                            "recovery_run_id": FAILED_RUN_ID,
+                            "recovery_journal_sequence": tail["sequence"],
+                            "recovery_journal_hash": tail["hash"],
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+
+    def recover_explicitly(path, journal, *, operator_confirmation):
+        state = _read_lock_state(Path(path).read_bytes())
+        assert state["state"] == "recovery_required"
+        assert operator_confirmation == "LOCK_RECOVERY_CONFIRMATION"
+        assert state["recovery_journal_sequence"] == records[-1]["sequence"]
+        _Journal(Path(journal), records).append(
+            FAILED_RUN_ID,
+            "reconcile",
+            "operator_lock_recovery_approved",
+            lock_state="recovery_required",
+            reviewed_through_sequence=records[-1]["sequence"],
+        )
+        with Path(path).open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "state": "released",
+                        "owner_token": None,
+                        "pid": os.getpid(),
+                        "timestamp": "2026-12-03T15:00:03+00:00",
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                + "\n"
+            )
+
+    coordinator = B52AbortedA2Recovery(
+        lock_path,
+        journal_path,
+        read_journal=read_journal,
+        read_lock_state=_read_lock_state,
+        journal_factory=journal_factory,
+        recover_explicitly=recover_explicitly,
+        operator_lock_factory=FakeOperatorLock,
+        process_exists=process_exists or (lambda _pid: False),
+        find_a2_processes=lambda: [],
+        phase_reconcile="reconcile",
+        lock_recovery_confirmation="LOCK_RECOVERY_CONFIRMATION",
+    )
+    return coordinator
+
+
+def _write_released_lock(path, pid=861358):
+    path.write_text(
+        json.dumps(
+            {
+                "state": "released",
+                "owner_token": None,
+                "pid": pid,
+                "timestamp": "2026-12-03T14:26:15+00:00",
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
 
 def _write_active_lock(path, pid):
@@ -372,6 +563,148 @@ def test_interrupted_recovery_failure_never_resolves_the_lock(tmp_path):
         record["event"] == "operator_infrastructure_recovery_failed"
         for record in records
     )
+
+
+def test_aborted_a2_recovery_binds_terminal_ambiguity_and_holds_reacquired_lock(
+    tmp_path,
+):
+    lock_path = tmp_path / "operator.lock"
+    journal_path = tmp_path / "journal.jsonl"
+    _write_released_lock(lock_path)
+    records = _failed_run_journal()
+    coordinator = _aborted_coordinator(lock_path, journal_path, records)
+    expected = {**EXPECTED, "evidence_sha256": "b" * 64}
+
+    async def inspect():
+        assert _read_lock_state(lock_path.read_bytes())["state"] == "active"
+        return _before_evidence()
+
+    async def restore(_before):
+        assert _read_lock_state(lock_path.read_bytes())["state"] == "active"
+        return _after_evidence()
+
+    result = asyncio.run(
+        coordinator.execute_after_abort(
+            checkpoint=FAILED_CHECKPOINT,
+            expected=expected,
+            operator_confirmation=B52AbortedA2Recovery.RECOVERY_CONFIRMATION,
+            inspect=inspect,
+            restore=restore,
+        )
+    )
+
+    assert result["topology_verified"] is True
+    assert result["recover_mongo_outcome"] == "ambiguous_not_successful"
+    assert _read_lock_state(lock_path.read_bytes())["state"] == "released"
+    assert sum(
+        record["event"] == "operation_outcome_ambiguous"
+        and record.get("operation") == "recover_mongo"
+        for record in records
+    ) == 1
+    assert not any(
+        record["event"] == "operation_completed"
+        and record.get("operation") == "recover_mongo"
+        for record in records
+    )
+    assert any(
+        record["event"] == "operator_infrastructure_recovery_completed"
+        and record.get("interrupted_sequence") == 63
+        and record.get("interrupted_hash") == FAILED_START_HASH
+        for record in records
+    )
+    assert records[-1]["event"] == "operator_lock_recovery_approved"
+
+
+def test_aborted_a2_recovery_failure_retains_recovery_required_lock(tmp_path):
+    lock_path = tmp_path / "operator.lock"
+    journal_path = tmp_path / "journal.jsonl"
+    _write_released_lock(lock_path)
+    records = _failed_run_journal()
+    coordinator = _aborted_coordinator(lock_path, journal_path, records)
+    expected = {**EXPECTED, "evidence_sha256": "b" * 64}
+
+    async def inspect():
+        return _before_evidence()
+
+    async def restore(_before):
+        raise TimeoutError("simulated topology restoration failure")
+
+    with pytest.raises(TimeoutError, match="simulated topology restoration failure"):
+        asyncio.run(
+            coordinator.execute_after_abort(
+                checkpoint=FAILED_CHECKPOINT,
+                expected=expected,
+                operator_confirmation=B52AbortedA2Recovery.RECOVERY_CONFIRMATION,
+                inspect=inspect,
+                restore=restore,
+            )
+        )
+
+    assert _read_lock_state(lock_path.read_bytes())["state"] == "recovery_required"
+    assert any(
+        record["event"] == "operator_infrastructure_recovery_failed"
+        for record in records
+    )
+    assert not any(
+        record["event"] == "operator_lock_recovery_approved"
+        for record in records
+    )
+
+
+def test_aborted_a2_recovery_rejects_live_owner_or_changed_journal_before_lock(
+    tmp_path,
+):
+    lock_path = tmp_path / "operator.lock"
+    journal_path = tmp_path / "journal.jsonl"
+    _write_released_lock(lock_path)
+    records = _failed_run_journal()
+    coordinator = _aborted_coordinator(
+        lock_path,
+        journal_path,
+        records,
+        process_exists=lambda pid: pid == FAILED_CHECKPOINT["owner_pid"],
+    )
+    expected = {**EXPECTED, "evidence_sha256": "b" * 64}
+    inspected = []
+
+    async def inspect():
+        inspected.append(True)
+        return _before_evidence()
+
+    async def restore(_before):
+        raise AssertionError("must not restore with the previous owner still present")
+
+    with pytest.raises(RuntimeError, match="previous A2 process is still present"):
+        asyncio.run(
+            coordinator.execute_after_abort(
+                checkpoint=FAILED_CHECKPOINT,
+                expected=expected,
+                operator_confirmation=B52AbortedA2Recovery.RECOVERY_CONFIRMATION,
+                inspect=inspect,
+                restore=restore,
+            )
+        )
+    assert inspected == []
+    assert _read_lock_state(lock_path.read_bytes())["state"] == "released"
+
+    _write_released_lock(lock_path)
+    changed = _failed_run_journal()
+    changed[-1]["hash"] = "f" * 64
+    coordinator = _aborted_coordinator(
+        lock_path, journal_path, changed, process_exists=lambda _pid: False
+    )
+    with pytest.raises(RuntimeError, match="terminal abort checkpoint"):
+        asyncio.run(
+            coordinator.execute_after_abort(
+                checkpoint=FAILED_CHECKPOINT,
+                expected=expected,
+                operator_confirmation=B52AbortedA2Recovery.RECOVERY_CONFIRMATION,
+                inspect=inspect,
+                restore=restore,
+            )
+        )
+    assert inspected == []
+    assert _read_lock_state(lock_path.read_bytes())["state"] == "recovery_required"
 
 
 def test_recovery_requires_all_three_read_only_pings_and_exact_resource_identity(

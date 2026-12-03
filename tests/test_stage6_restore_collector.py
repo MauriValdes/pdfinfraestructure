@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import scripts.stage6_b5_lab as stage6_b5_lab_module
 import scripts.stage6_restore_collector as collector_module
 from scripts.stage6_b5_lab import _load_interrupted_a2_recovery_evidence
 from scripts.stage6_restore_collector import (
@@ -1487,3 +1488,118 @@ def test_interrupted_a2_evidence_loader_binds_checkpoint_and_resource_fingerprin
     path.write_text(json.dumps(evidence), encoding="utf-8")
     with pytest.raises(RuntimeError, match="reviewed interrupted A2"):
         _load_interrupted_a2_recovery_evidence(path)
+
+
+def test_aborted_a2_checkpoint_loader_pins_the_new_ambiguous_run_and_lock(
+    monkeypatch, tmp_path
+):
+    import importlib
+    import sys
+
+    evidence = {
+        "read_only": True,
+        "simulated": False,
+        "journal": {
+            "run_id": "dc36296d-7c3d-45ad-82cd-2960d1353cff",
+            "records": [
+                {
+                    "sequence": 36,
+                    "hash": "2d0ba67bbc633999f89c1fed52e6a0c88c18151b5cf94582040bb387d61ea480",
+                    "event": "operation_started",
+                    "operation": "recover_mongo",
+                    "phase": "mongo_recovered",
+                }
+            ],
+        },
+        "lock": {"state": "active", "pid": 693233},
+        "resources": {
+            "mongo": {
+                "id": "mongo-id",
+                "mounts": {
+                    "/data/db": "mongo-data",
+                    "/data/configdb": "configdb-volume",
+                },
+            },
+            "writer": {"id": "writer-id"},
+            "restart_probe": {"id": "restart-probe-id"},
+            "networks": {
+                "writers": "writers-network",
+                "control": "control-network",
+                "offline": "offline-network",
+                "external": "external-network",
+            },
+        },
+    }
+    path = tmp_path / "reviewed-baseline.json"
+    path.write_text(json.dumps(evidence), encoding="utf-8")
+    shared = tmp_path / "shared-state"
+    shared.mkdir()
+    (shared / "offline.lock").write_text("released", encoding="utf-8")
+    records = [
+        {
+            "sequence": 42,
+            "run_id": "29dd02e9-9ab8-454c-beca-c666646ebaf8",
+            "event": "run_started",
+            "phase": "preflight",
+            "hash": "2" * 64,
+        },
+        {
+            "sequence": 63,
+            "run_id": "29dd02e9-9ab8-454c-beca-c666646ebaf8",
+            "event": "operation_started",
+            "phase": "mongo_recovered",
+            "operation": "recover_mongo",
+            "hash": "d3c6275f1e7c21e3a941359723d8a654f95b79e68cec399d61e2e546ce96dd3e",
+        },
+        {
+            "sequence": 64,
+            "run_id": "29dd02e9-9ab8-454c-beca-c666646ebaf8",
+            "event": "operation_outcome_ambiguous",
+            "phase": "mongo_recovered",
+            "operation": "recover_mongo",
+            "hash": "ba3adbe3410ad1ac6f2d6bf76cae0c3971016c02f2eb0d18805de328955ad559",
+        },
+        {
+            "sequence": 65,
+            "run_id": "29dd02e9-9ab8-454c-beca-c666646ebaf8",
+            "event": "run_aborted",
+            "phase": "aborted",
+            "hash": "7f009f4ed7b8cb56db18a00cb457e036916716d6c71ffd973f447efae94181d3",
+        },
+    ]
+    fake_maintenance = SimpleNamespace(
+        read_journal=lambda _path: records,
+        _read_lock_state=lambda _data: {"state": "released", "pid": 861358},
+    )
+    original_import = importlib.import_module
+
+    def import_module(name, package=None):
+        if name == "src.maintenance.offline_maintenance":
+            return fake_maintenance
+        return original_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", import_module)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(stage6_b5_lab_module, "SHARED_STATE", shared)
+    monkeypatch.setattr(stage6_b5_lab_module, "MS3_SOURCE", tmp_path / "ms3")
+
+    checkpoint, expected = stage6_b5_lab_module._load_aborted_a2_recovery_checkpoint(
+        path
+    )
+
+    assert checkpoint == {
+        "run_id": "29dd02e9-9ab8-454c-beca-c666646ebaf8",
+        "sequence": 63,
+        "hash": "d3c6275f1e7c21e3a941359723d8a654f95b79e68cec399d61e2e546ce96dd3e",
+        "terminal_sequence": 64,
+        "terminal_hash": "ba3adbe3410ad1ac6f2d6bf76cae0c3971016c02f2eb0d18805de328955ad559",
+        "abort_sequence": 65,
+        "abort_hash": "7f009f4ed7b8cb56db18a00cb457e036916716d6c71ffd973f447efae94181d3",
+        "owner_pid": 861358,
+    }
+    assert expected["mongo_container_id"] == "mongo-id"
+    assert expected["evidence_sha256"]
+
+    records[-1]["hash"] = "f" * 64
+    with pytest.raises(RuntimeError, match="terminal abort checkpoint"):
+        stage6_b5_lab_module._load_aborted_a2_recovery_checkpoint(path)

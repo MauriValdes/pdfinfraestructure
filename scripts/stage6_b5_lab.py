@@ -881,6 +881,47 @@ def _load_interrupted_a2_recovery_evidence(path: Path) -> tuple[dict, dict]:
     return checkpoint, expected
 
 
+def _load_aborted_a2_recovery_checkpoint(path: Path) -> tuple[dict, dict]:
+    """Bind the known fresh A2 abort to its ambiguous terminal event and lock."""
+    import importlib
+    import sys
+
+    _, expected = _load_interrupted_a2_recovery_evidence(path)
+    source = str(MS3_SOURCE.resolve())
+    if source not in sys.path:
+        sys.path.insert(0, source)
+    maintenance = importlib.import_module(
+        "src.maintenance.offline_maintenance"
+    )
+    records = maintenance.read_journal(SHARED_STATE / "offline.journal.jsonl")
+    lock_state = maintenance._read_lock_state(
+        (SHARED_STATE / "offline.lock").read_bytes()
+    )
+    checkpoint = {
+        "run_id": "29dd02e9-9ab8-454c-beca-c666646ebaf8",
+        "sequence": 63,
+        "hash": "d3c6275f1e7c21e3a941359723d8a654f95b79e68cec399d61e2e546ce96dd3e",
+        "terminal_sequence": 64,
+        "terminal_hash": "ba3adbe3410ad1ac6f2d6bf76cae0c3971016c02f2eb0d18805de328955ad559",
+        "abort_sequence": 65,
+        "abort_hash": "7f009f4ed7b8cb56db18a00cb457e036916716d6c71ffd973f447efae94181d3",
+    }
+    if (
+        not isinstance(lock_state, dict)
+        or lock_state.get("state") != "released"
+        or type(lock_state.get("pid")) is not int
+        or lock_state["pid"] <= 0
+        or not records
+        or records[-1].get("sequence") != checkpoint["abort_sequence"]
+    ):
+        raise RuntimeError("current lock or journal is not the reviewed aborted A2 state")
+    checkpoint["owner_pid"] = lock_state["pid"]
+    from scripts.b52_recovery import B52AbortedA2Recovery
+
+    B52AbortedA2Recovery._validate_aborted_checkpoint(records, checkpoint)
+    return checkpoint, expected
+
+
 async def recover_interrupted_b52_a2(
     *,
     evidence_path: Path,
@@ -970,6 +1011,98 @@ async def recover_interrupted_b52_a2(
         ),
     )
     return await coordinator.execute(
+        checkpoint=checkpoint,
+        expected=expected,
+        operator_confirmation=operator_confirmation,
+        inspect=inspect,
+        restore=restore,
+    )
+
+
+async def recover_aborted_b52_a2(
+    *,
+    evidence_path: Path,
+    operator_confirmation: str,
+) -> dict:
+    """Restore topology after the reviewed A2 terminal ambiguity, without retry."""
+    import importlib
+    import sys
+
+    from scripts.b52_recovery import B52AbortedA2Recovery
+    from scripts.mongo_network_isolation import DockerCommandRunner
+    from scripts.offline_admin import run_offline_administration
+
+    _bind_dedicated_docker_host()
+    evidence_path = Path(evidence_path).resolve()
+    checkpoint, expected = _load_aborted_a2_recovery_checkpoint(evidence_path)
+    source = str(MS3_SOURCE.resolve())
+    if source not in sys.path:
+        sys.path.insert(0, source)
+    maintenance = importlib.import_module(
+        "src.maintenance.offline_maintenance"
+    )
+    source_env = _read_env(STATE / "source.env")
+    runner = DockerCommandRunner(
+        env={
+            **os.environ,
+            "DOCKER_HOST": DOCKER_HOST,
+            "MONGO_URI": source_env["STAGE6_BACKUP_URI"],
+        }
+    )
+    config = _source_isolation_config()
+
+    async def inspect():
+        async def runtime(adapter):
+            evidence = await adapter.inspect_interrupted_topology(
+                expected=expected
+            )
+            return {
+                "verified": evidence.verified,
+                "simulated": evidence.simulated,
+                **evidence.details,
+            }
+
+        return await run_offline_administration(
+            config,
+            runner=runner,
+            runtime=runtime,
+        )
+
+    async def restore(_before):
+        async def runtime(adapter):
+            evidence = await adapter.restore_interrupted_topology(
+                operator_confirmation=(
+                    adapter.INTERRUPTED_RECOVERY_CONFIRMATION
+                ),
+                expected=expected,
+            )
+            return {
+                "verified": evidence.verified,
+                "simulated": evidence.simulated,
+                **evidence.details,
+            }
+
+        return await run_offline_administration(
+            config,
+            runner=runner,
+            runtime=runtime,
+        )
+
+    coordinator = B52AbortedA2Recovery(
+        SHARED_STATE / "offline.lock",
+        SHARED_STATE / "offline.journal.jsonl",
+        read_journal=maintenance.read_journal,
+        read_lock_state=maintenance._read_lock_state,
+        journal_factory=maintenance.DurableJournal,
+        recover_explicitly=maintenance.FileOperatorLock.recover_explicitly,
+        operator_lock_factory=maintenance.FileOperatorLock,
+        process_exists=B52AbortedA2Recovery._process_exists,
+        phase_reconcile=maintenance.Phase.RECONCILE,
+        lock_recovery_confirmation=(
+            maintenance.FileOperatorLock.RECOVERY_CONFIRMATION
+        ),
+    )
+    return await coordinator.execute_after_abort(
         checkpoint=checkpoint,
         expected=expected,
         operator_confirmation=operator_confirmation,
@@ -1325,6 +1458,7 @@ def main() -> None:
             "integrate",
             "b52-ready",
             "recover-interrupted-a2",
+            "recover-aborted-a2",
         ),
     )
     parser.add_argument("--recovery-evidence", type=Path)
@@ -1422,6 +1556,21 @@ def main() -> None:
 
         result = asyncio.run(
             recover_interrupted_b52_a2(
+                evidence_path=args.recovery_evidence,
+                operator_confirmation=args.operator_confirmation,
+            )
+        )
+        print(json.dumps(result, sort_keys=True))
+    elif action == "recover-aborted-a2":
+        if args.recovery_evidence is None or not args.operator_confirmation:
+            parser.error(
+                "recover-aborted-a2 requires --recovery-evidence and "
+                "--operator-confirmation"
+            )
+        import asyncio
+
+        result = asyncio.run(
+            recover_aborted_b52_a2(
                 evidence_path=args.recovery_evidence,
                 operator_confirmation=args.operator_confirmation,
             )
