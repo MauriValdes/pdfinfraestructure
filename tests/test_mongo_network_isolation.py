@@ -298,6 +298,177 @@ def test_recover_mongo_rejects_active_writer_before_mutation(tmp_path, monkeypat
     assert runner.commands == []
 
 
+def _exercise_recover_mongo_probe_sequence(
+    monkeypatch, tmp_path, probe_outcomes, *, timeout=1.0
+):
+    import scripts.mongo_network_isolation as isolation_module
+
+    target = replace(make_target(tmp_path), operation_timeout_seconds=timeout)
+    runner = FakeRunner()
+    adapter = MongoNetworkIsolationAdapter(target, runner=runner)
+    adapter._stage = "offline"
+    snapshot = make_offline_snapshot(target, stop_writers=True)
+    adapter._resource_ids = {
+        service: container["Id"] for service, container in snapshot.containers.items()
+    }
+    adapter._network_ids = {
+        name: network["Id"] for name, network in snapshot.networks.items()
+    }
+    adapter._volume_identity = adapter._volume_fingerprint(snapshot.volume)
+    adapter._mongo_mount_identity = adapter._mongo_mount_fingerprint(snapshot)
+    monkeypatch.setattr(adapter, "_snapshot", lambda: _async_value(snapshot))
+    monkeypatch.setattr(
+        adapter,
+        "_inspect_container_id",
+        lambda _container_id: _async_value({"State": {"Status": "exited"}}),
+    )
+
+    outcomes = iter(probe_outcomes)
+    probe_calls = []
+
+    async def probe(*_args, **_kwargs):
+        probe_calls.append(True)
+        outcome = next(outcomes)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(adapter, "_require_probe", probe)
+    clock = [0.0]
+
+    async def advance_sleep(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(isolation_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(isolation_module.asyncio, "sleep", advance_sleep)
+    return adapter, probe_calls
+
+
+async def _async_value(value):
+    return value
+
+
+def test_recover_mongo_retries_failed_offline_probes_until_connected(
+    tmp_path, monkeypatch
+):
+    from scripts.mongo_network_isolation import ProbeFailure
+
+    adapter, probe_calls = _exercise_recover_mongo_probe_sequence(
+        monkeypatch,
+        tmp_path,
+        [
+            ProbeFailure("connectivity", error_type="ServerSelectionTimeoutError"),
+            ProbeFailure("connectivity", error_type="ConnectionFailure"),
+            {"ok": True, "kind": "connected"},
+        ],
+    )
+
+    result = asyncio.run(adapter.recover_mongo())
+
+    assert result.operation == "recover_mongo"
+    assert result.verified is True
+    assert len(probe_calls) == 3
+
+
+@pytest.mark.parametrize(
+    ("category", "error_type"),
+    [
+        ("connectivity", "ServerSelectionTimeoutError"),
+        ("authentication", "AuthenticationFailure"),
+        ("invalid_response", None),
+        ("execution", "DockerCommandError"),
+    ],
+)
+def test_recover_mongo_deadline_preserves_last_sanitized_probe_category(
+    tmp_path, monkeypatch, category, error_type
+):
+    from scripts.mongo_network_isolation import ProbeFailure
+
+    last_failure = ProbeFailure(category, error_type=error_type)
+    adapter, probe_calls = _exercise_recover_mongo_probe_sequence(
+        monkeypatch,
+        tmp_path,
+        [
+            ProbeFailure("connectivity", error_type="ServerSelectionTimeoutError"),
+            last_failure,
+        ],
+        timeout=0.5,
+    )
+
+    with pytest.raises(IsolationError) as raised:
+        asyncio.run(adapter.recover_mongo())
+
+    message = str(raised.value)
+    assert f"last_probe_category={category}" in message
+    if error_type:
+        assert f"last_probe_error_type={error_type}" in message
+    else:
+        assert "last_probe_error_type=" not in message
+    assert len(probe_calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("response", "category"),
+    [
+        (
+            '{"ok":false,"kind":"connectivity_denied",'
+            '"error":"ServerSelectionTimeoutError"}',
+            "connectivity",
+        ),
+        (
+            '{"ok":false,"kind":"unexpected_mongo_error",'
+            '"error":"AuthenticationFailure","detail":"password=private"}',
+            "authentication",
+        ),
+        ("not-json-with-private-credential", "invalid_response"),
+    ],
+)
+def test_offline_probe_failures_have_sanitized_categories(
+    tmp_path, response, category
+):
+    adapter = MongoNetworkIsolationAdapter(
+        make_target(tmp_path), runner=FakeRunner(response)
+    )
+
+    with pytest.raises(IsolationError) as raised:
+        asyncio.run(
+            adapter._require_probe(
+                adapter.target.offline_service,
+                "ping",
+                "probe-category",
+                expected="connected",
+            )
+        )
+
+    assert raised.value.category == category
+    assert "private" not in str(raised.value)
+
+
+def test_offline_probe_execution_failure_is_categorized_without_error_text(tmp_path):
+    from scripts.mongo_network_isolation import DockerCommandError
+
+    uri = "mongodb://backup:private-password@mongo:27017/lab"
+    adapter = MongoNetworkIsolationAdapter(
+        make_target(tmp_path),
+        runner=FakeRunner(DockerCommandError(f"failed to run {uri}")),
+    )
+
+    with pytest.raises(IsolationError) as raised:
+        asyncio.run(
+            adapter._require_probe(
+                adapter.target.offline_service,
+                "ping",
+                "probe-execution",
+                expected="connected",
+            )
+        )
+
+    assert raised.value.category == "execution"
+    assert raised.value.error_type == "DockerCommandError"
+    assert uri not in str(raised.value)
+    assert "private-password" not in str(raised.value)
+
+
 def test_restore_initial_topology_requires_explicit_successful_cycle_gate(
     tmp_path, monkeypatch
 ):
@@ -528,11 +699,32 @@ def test_interrupted_topology_restore_requires_recovery_gate_and_verifies_all_ro
     ]
 
 
-def test_offline_probe_inherits_configured_mongo_uri_without_argv_secret(tmp_path):
+def test_offline_probe_uri_reaches_exec_environment_not_argv_or_logs(
+    tmp_path, monkeypatch, caplog
+):
+    import scripts.mongo_network_isolation as isolation_module
+
     target = make_target(tmp_path)
-    runner = FakeRunner('{"ok":true,"kind":"connected"}')
     backup_uri = "mongodb://backup:secret-value@mongo:27017/lab?authSource=lab"
-    runner.env = {"MONGO_URI": backup_uri}
+    captured = {}
+
+    class Process:
+        returncode = 0
+
+        async def communicate(self):
+            return b'{"ok":true,"kind":"connected"}', b""
+
+    async def create_subprocess_exec(*argv, **kwargs):
+        captured["argv"] = argv
+        captured["env"] = kwargs["env"]
+        return Process()
+
+    monkeypatch.setattr(
+        isolation_module.asyncio,
+        "create_subprocess_exec",
+        create_subprocess_exec,
+    )
+    runner = DockerCommandRunner(env={"MONGO_URI": backup_uri})
     adapter = MongoNetworkIsolationAdapter(target, runner=runner)
 
     result = asyncio.run(
@@ -545,7 +737,7 @@ def test_offline_probe_inherits_configured_mongo_uri_without_argv_secret(tmp_pat
     )
 
     assert result == {"ok": True, "kind": "connected", "error": None}
-    argv = runner.commands[0][0]
+    argv = captured["argv"]
     assert (
         "exec",
         "-T",
@@ -554,6 +746,49 @@ def test_offline_probe_inherits_configured_mongo_uri_without_argv_secret(tmp_pat
         target.offline_service,
     ) == tuple(argv[argv.index("exec") : argv.index("exec") + 5])
     assert backup_uri not in argv
+    assert "secret-value" not in argv
+    assert captured["env"]["MONGO_URI"] == backup_uri
+    assert backup_uri not in caplog.text
+    assert "secret-value" not in caplog.text
+
+
+def test_docker_runner_redacts_uri_and_password_from_execution_errors(
+    monkeypatch, caplog
+):
+    import scripts.mongo_network_isolation as isolation_module
+    from scripts.mongo_network_isolation import DockerCommandError
+
+    uri = "mongodb://backup:secret-value@mongo:27017/lab?authSource=lab"
+    raw_password = "secret-value"
+
+    class Process:
+        returncode = 1
+
+        async def communicate(self):
+            return b"", f"failed for {uri}; password={raw_password}".encode()
+
+    async def create_subprocess_exec(*_argv, **_kwargs):
+        return Process()
+
+    monkeypatch.setattr(
+        isolation_module.asyncio,
+        "create_subprocess_exec",
+        create_subprocess_exec,
+    )
+    runner = DockerCommandRunner(env={"MONGO_URI": uri})
+
+    with pytest.raises(DockerCommandError) as raised:
+        asyncio.run(
+            runner.run(
+                ("docker", "compose", "exec", "-T", "--env", "MONGO_URI"),
+                timeout=1,
+            )
+        )
+
+    assert uri not in str(raised.value)
+    assert raw_password not in str(raised.value)
+    assert uri not in caplog.text
+    assert raw_password not in caplog.text
 
 
 def test_preconditions_match_controller_pre_and_post_drain_phase(tmp_path, monkeypatch):

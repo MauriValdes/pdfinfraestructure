@@ -20,6 +20,7 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol, Sequence
+from urllib.parse import unquote, urlsplit
 
 
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
@@ -30,10 +31,53 @@ _CONNECTIVITY_ERRORS = {
     "NetworkTimeout",
     "ServerSelectionTimeoutError",
 }
+_AUTHENTICATION_ERRORS = {
+    "AuthenticationFailure",
+    "ConfigurationError",
+    "InvalidURI",
+    "OperationFailure",
+}
+_SAFE_PROBE_ERROR_TYPES = _CONNECTIVITY_ERRORS | _AUTHENTICATION_ERRORS | {
+    "AmbiguousDockerOperation",
+    "DockerCommandError",
+    "OSError",
+    "TimeoutError",
+}
 
 
 class IsolationError(RuntimeError):
     """Precondition, verification, or state-machine failure."""
+
+
+class ProbeFailure(IsolationError):
+    """Sanitized, categorized failure from executing or validating a probe."""
+
+    _CATEGORIES = {
+        "connectivity",
+        "authentication",
+        "invalid_response",
+        "execution",
+    }
+
+    def __init__(
+        self,
+        category: str,
+        *,
+        error_type: str | None = None,
+        summary: str | None = None,
+    ):
+        if category not in self._CATEGORIES:
+            raise ValueError("unknown probe failure category")
+        if error_type not in _SAFE_PROBE_ERROR_TYPES:
+            error_type = None
+        self.category = category
+        self.error_type = error_type
+        message = f"probe_category={category}"
+        if summary:
+            message += f"; {summary}"
+        if error_type:
+            message += f"; probe_error_type={error_type}"
+        super().__init__(message)
 
 
 class DockerCommandError(IsolationError):
@@ -319,12 +363,25 @@ class DockerCommandRunner:
 
     def __init__(self, *, env: dict[str, str] | None = None):
         self.env = dict(os.environ if env is None else env)
-        self._secrets = tuple(
+        secrets_to_redact = {
             value
             for key, value in self.env.items()
             if any(part in key.upper() for part in ("PASSWORD", "SECRET", "TOKEN"))
             and value
-        )
+        }
+        for key, value in self.env.items():
+            if "URI" not in key.upper() or not value:
+                continue
+            secrets_to_redact.add(value)
+            try:
+                parsed = urlsplit(value)
+                if parsed.username:
+                    secrets_to_redact.add(unquote(parsed.username))
+                if parsed.password:
+                    secrets_to_redact.add(unquote(parsed.password))
+            except ValueError:
+                continue
+        self._secrets = tuple(sorted(secrets_to_redact, key=len, reverse=True))
 
     async def run(
         self, argv: Sequence[str], *, timeout: float, mutating: bool = False
@@ -1028,6 +1085,7 @@ class MongoNetworkIsolationAdapter:
                for s in self.target.writer_services):
             raise IsolationError("writer appeared during MongoDB recovery")
         ready = False
+        last_probe_failure: ProbeFailure | None = None
         deadline = time.monotonic() + self.target.operation_timeout_seconds
         while time.monotonic() < deadline:
             current = await self._snapshot()
@@ -1042,10 +1100,25 @@ class MongoNetworkIsolationAdapter:
                 ready = True
                 after = current
                 break
-            except IsolationError:
+            except ProbeFailure as error:
+                last_probe_failure = error
                 await asyncio.sleep(min(0.25, max(0, deadline - time.monotonic())))
         if not ready:
-            raise IsolationError("MongoDB did not complete startup recovery before deadline")
+            if last_probe_failure is None:
+                diagnostic = "last_probe_category=not_observed"
+            else:
+                diagnostic = (
+                    f"last_probe_category={last_probe_failure.category}"
+                )
+                if last_probe_failure.error_type:
+                    diagnostic += (
+                        "; last_probe_error_type="
+                        f"{last_probe_failure.error_type}"
+                    )
+            raise IsolationError(
+                "MongoDB did not complete startup recovery before deadline; "
+                f"{diagnostic}"
+            )
         # Docker may reassign the endpoint IP on restart. From this point on the
         # post-recovery address, not the pre-restart observation, is the pin.
         self._mongo_ips.update(after.mongo_ips)
@@ -1758,31 +1831,57 @@ class MongoNetworkIsolationAdapter:
             if host is not None:
                 args.append(host)
             argv = self._compose(*exec_args, service, *args)
-        output = await self._run(argv)
+        try:
+            output = await self._run(argv)
+        except (IsolationError, OSError, asyncio.TimeoutError) as error:
+            error_type = type(error).__name__
+            if error_type not in _SAFE_PROBE_ERROR_TYPES:
+                error_type = "DockerCommandError"
+            raise ProbeFailure("execution", error_type=error_type) from None
         try:
             result = json.loads(output)
-        except (json.JSONDecodeError, TypeError) as error:
-            raise IsolationError(f"{service} probe returned invalid JSON") from error
+        except (json.JSONDecodeError, TypeError):
+            raise ProbeFailure("invalid_response") from None
         if not isinstance(result, dict) or type(result.get("ok")) is not bool:
-            raise IsolationError(f"{service} probe result has no strict boolean status")
+            raise ProbeFailure(
+                "invalid_response",
+                summary="probe result has no strict boolean status",
+            ) from None
         if expected == "connected":
             if result.get("ok") is not True or result.get("kind") not in {
                 "connected",
                 "written",
             }:
-                raise IsolationError(
-                    f"{service} positive probe failed or returned an unexpected result"
-                )
+                kind = result.get("kind")
+                error_type = result.get("error")
+                if (
+                    kind == "connectivity_denied"
+                    and error_type in _CONNECTIVITY_ERRORS
+                ):
+                    raise ProbeFailure(
+                        "connectivity", error_type=error_type
+                    ) from None
+                if (
+                    kind == "unexpected_mongo_error"
+                    and error_type in _AUTHENTICATION_ERRORS
+                ):
+                    raise ProbeFailure(
+                        "authentication", error_type=error_type
+                    ) from None
+                raise ProbeFailure(
+                    "invalid_response",
+                    summary="positive probe returned an unrecognized result",
+                ) from None
         elif expected == "connectivity_denied":
             if (
                 result.get("ok") is not False
                 or result.get("kind") != "connectivity_denied"
                 or result.get("error") not in _CONNECTIVITY_ERRORS
             ):
-                raise IsolationError(
-                    f"{service} negative probe was not a recognized connectivity denial "
-                    f"(kind={result.get('kind')!r}, error={result.get('error')!r})"
-                )
+                raise ProbeFailure(
+                    "invalid_response",
+                    summary="negative probe was not a recognized connectivity denial",
+                ) from None
         else:
             raise ValueError(f"unknown expected probe outcome: {expected}")
         return {"ok": result["ok"], "kind": result["kind"], "error": result.get("error")}
