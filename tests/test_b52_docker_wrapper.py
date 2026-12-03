@@ -323,6 +323,59 @@ def test_missing_uri_fails_closed_before_sudo(wrapper_harness):
     assert URI not in result.stdout + result.stderr
 
 
+def test_mongorestore_container_config_flag_is_allowed_only_after_image(
+    wrapper_harness,
+):
+    cli, record = wrapper_harness
+
+    result = _invoke(
+        cli,
+        "create",
+        "--name",
+        "pdf-mongorestore-test",
+        "--network",
+        f"container:{CONTAINER_ID}",
+        "--mount",
+        "type=bind,src=/private/restore.yaml,dst=/run/restore.yaml,readonly",
+        "--mount",
+        "type=bind,src=/private/archive.archive,dst=/run/restore.archive,readonly",
+        "--user",
+        "1000:1000",
+        "--pull=never",
+        "mongo:8.0.38",
+        "mongorestore",
+        "--config",
+        "/run/restore.yaml",
+        "--archive=/run/restore.archive",
+        "--stopOnError",
+        "--nsInclude",
+        "b5_source_data.fs.files",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert record.exists()
+    accepted_record = record.read_bytes()
+
+    rejected = _invoke(cli, "compose", "--config", "/tmp/docker-config", "ps")
+    assert rejected.returncode == 64
+    assert URI not in rejected.stdout + rejected.stderr
+
+    missing_read_only_mount = _invoke(
+        cli,
+        "create",
+        "mongo:8.0.38",
+        "mongorestore",
+        "--config",
+        "/run/restore.yaml",
+    )
+    assert missing_read_only_mount.returncode == 64
+    assert record.read_bytes() == accepted_record
+
+    inline_config = _invoke(cli, "create", "mongo:8.0.38", "mongorestore",
+                            "--config=/run/restore.yaml")
+    assert inline_config.returncode == 64
+
+
 def test_probe_wrapper_rejects_unapproved_command(wrapper_harness):
     cli, record = wrapper_harness
 

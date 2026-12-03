@@ -124,10 +124,53 @@ case "$1" in
     *) reject ;;
 esac
 
+command_name=$1
 previous=
+restore_command_seen=0
+restore_config_seen=0
+restore_config_path_seen=0
+restore_config_mount_seen=0
+restore_archive_mount_seen=0
+restore_archive_arg_seen=0
+restore_user_seen=0
+restore_network_seen=0
+restore_stop_on_error_seen=0
 for arg in "$@"; do
+    if [ "$previous" = "mongo:8.0.38" ] && [ "$arg" = "mongorestore" ]; then
+        restore_command_seen=1
+    fi
+    if [ "$previous" = "--config" ]; then
+        [ "$arg" = "/run/restore.yaml" ] || reject
+        restore_config_path_seen=1
+    fi
+    if [ "$previous" = "--user" ] && [ "$arg" = "1000:1000" ]; then
+        restore_user_seen=1
+    fi
     case "$arg" in
-        -H|--host|--host=*|--context|--context=*|--config|--config=*|--tls|--tlsverify|MONGO_URI=*|--env=MONGO_URI=*)
+        *dst=/run/restore.yaml,readonly*) restore_config_mount_seen=1 ;;
+        *dst=/run/restore.archive,readonly*) restore_archive_mount_seen=1 ;;
+        --archive=/run/restore.archive) restore_archive_arg_seen=1 ;;
+        --stopOnError) restore_stop_on_error_seen=1 ;;
+        container:*)
+            container_id=${arg#container:}
+            case "$container_id" in
+                ''|*[!0-9a-f]*) ;;
+                *) [ "${#container_id}" -eq 64 ] && restore_network_seen=1 ;;
+            esac
+            ;;
+    esac
+    case "$arg" in
+        --config)
+            [ "$command_name" = "create" ] &&
+                [ "$restore_command_seen" -eq 1 ] &&
+                [ "$restore_config_mount_seen" -eq 1 ] &&
+                [ "$restore_archive_mount_seen" -eq 1 ] &&
+                [ "$restore_user_seen" -eq 1 ] &&
+                [ "$restore_network_seen" -eq 1 ] &&
+                [ "$restore_config_seen" -eq 0 ] || reject
+            restore_config_seen=1
+            ;;
+        -H|--host|--host=*|--context|--context=*|--config=*|--tls|--tlsverify|MONGO_URI=*|--env=MONGO_URI=*)
             echo "B5.2 Docker endpoint or secret override is forbidden" >&2
             exit 64
             ;;
@@ -137,6 +180,11 @@ for arg in "$@"; do
     fi
     previous=$arg
 done
+if [ "$restore_config_seen" -eq 1 ]; then
+    [ "$restore_config_path_seen" -eq 1 ] &&
+        [ "$restore_archive_arg_seen" -eq 1 ] &&
+        [ "$restore_stop_on_error_seen" -eq 1 ] || reject
+fi
 
 exec /usr/bin/env -i \
     PATH="$DOCKER_PATH" \
