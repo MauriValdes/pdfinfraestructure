@@ -270,3 +270,166 @@ def test_runtime_ambiguity_or_cancellation_propagates_without_rollback(
     assert runtime.calls_at_handoff == [1]
     assert len(runner.calls) == 1
     assert runner.calls[0][2] is False
+
+
+def test_reconciliation_composition_uses_a2_factory_and_hands_runtime_to_invoker(
+    tmp_path, monkeypatch
+):
+    import sys
+    from types import ModuleType
+
+    compose_file = tmp_path / "selected-compose.yml"
+    compose_file.write_text("services: {}\n", encoding="utf-8")
+    config = target_config(tmp_path, compose_file)
+    runner = ScriptedRunner(compose_config())
+    runtime_config = object()
+    controller_settings = object()
+    present = object()
+    approve = object()
+    client_factory = object()
+    runtime_result = {"status": "reported"}
+    calls = []
+    adapter_seen = []
+
+    def build_offline_reconciliation_runtime(
+        received_config,
+        *,
+        controller_settings,
+        present,
+        approve,
+        max_inventory_items,
+        association_lease_seconds,
+        client_factory,
+    ):
+        calls.append(
+            (
+                received_config,
+                controller_settings,
+                present,
+                approve,
+                max_inventory_items,
+                association_lease_seconds,
+                client_factory,
+            )
+        )
+
+        async def runtime(adapter):
+            adapter_seen.append(adapter)
+            return runtime_result
+
+        return runtime
+
+    root = ModuleType("src")
+    maintenance = ModuleType("src.maintenance")
+    runtime_module = ModuleType("src.maintenance.offline_runtime")
+    runtime_module.build_offline_reconciliation_runtime = (
+        build_offline_reconciliation_runtime
+    )
+    monkeypatch.setitem(sys.modules, "src", root)
+    monkeypatch.setitem(sys.modules, "src.maintenance", maintenance)
+    monkeypatch.setitem(
+        sys.modules, "src.maintenance.offline_runtime", runtime_module
+    )
+
+    module, _ = load_invoker()
+    compose_runtime = getattr(
+        module, "run_offline_reconciliation_administration", None
+    )
+    assert callable(compose_runtime), (
+        "external A2 reconciliation composition is not implemented"
+    )
+    returned = asyncio.run(
+        compose_runtime(
+            config,
+            offline_runtime_config=runtime_config,
+            controller_settings=controller_settings,
+            present=present,
+            approve=approve,
+            max_inventory_items=17,
+            association_lease_seconds=23,
+            client_factory=client_factory,
+            runner=runner,
+        )
+    )
+
+    assert returned is runtime_result
+    assert calls == [
+        (
+            runtime_config,
+            controller_settings,
+            present,
+            approve,
+            17,
+            23,
+            client_factory,
+        )
+    ]
+    assert len(adapter_seen) == 1
+    assert isinstance(adapter_seen[0], isolation.MongoNetworkIsolationAdapter)
+    assert len(runner.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RuntimeError("reconciliation runtime failure"),
+        asyncio.CancelledError(),
+    ],
+    ids=["runtime-error", "cancellation"],
+)
+def test_reconciliation_composition_propagates_runtime_errors_without_compensation(
+    tmp_path, monkeypatch, failure
+):
+    import sys
+    from types import ModuleType
+
+    compose_file = tmp_path / "selected-compose.yml"
+    compose_file.write_text("services: {}\n", encoding="utf-8")
+    config = target_config(tmp_path, compose_file)
+    runner = ScriptedRunner(compose_config())
+    observed = []
+
+    def build_offline_reconciliation_runtime(*_args, **_kwargs):
+        async def runtime(adapter):
+            observed.append(adapter)
+            raise failure
+
+        return runtime
+
+    root = ModuleType("src")
+    maintenance = ModuleType("src.maintenance")
+    runtime_module = ModuleType("src.maintenance.offline_runtime")
+    runtime_module.build_offline_reconciliation_runtime = (
+        build_offline_reconciliation_runtime
+    )
+    monkeypatch.setitem(sys.modules, "src", root)
+    monkeypatch.setitem(sys.modules, "src.maintenance", maintenance)
+    monkeypatch.setitem(
+        sys.modules, "src.maintenance.offline_runtime", runtime_module
+    )
+
+    module, _ = load_invoker()
+    compose_runtime = getattr(
+        module, "run_offline_reconciliation_administration", None
+    )
+    assert callable(compose_runtime), (
+        "external A2 reconciliation composition is not implemented"
+    )
+    with pytest.raises(type(failure)) as caught:
+        asyncio.run(
+            compose_runtime(
+                config,
+                offline_runtime_config=object(),
+                controller_settings=object(),
+                present=lambda _report: None,
+                approve=lambda *_args: False,
+                max_inventory_items=1,
+                association_lease_seconds=1,
+                runner=runner,
+            )
+        )
+
+    assert caught.value is failure
+    assert len(observed) == 1
+    assert len(runner.calls) == 1
+    assert all(call[2] is False for call in runner.calls)

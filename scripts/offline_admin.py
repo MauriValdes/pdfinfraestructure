@@ -7,8 +7,11 @@ window, Mongo client, and reconciliation resources.
 
 from __future__ import annotations
 
+import asyncio
+import importlib
 import json
 import os
+import sys
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import TypeVar
@@ -22,6 +25,89 @@ from scripts.mongo_network_isolation import (
 
 
 _Result = TypeVar("_Result")
+
+
+def build_operator_callbacks(
+    *,
+    input_fn: Callable[[str], str] | None = None,
+    output_fn: Callable[[str], object] | None = None,
+) -> tuple[
+    Callable[[dict], Awaitable[None]],
+    Callable[[str, dict[str, str], str], Awaitable[bool]],
+]:
+    """Create async JSON presentation and one-candidate console approval callbacks.
+
+    Approval is a single-use, exact token bound to the A2 report, candidate,
+    and action. The callbacks intentionally provide no approve-all path.
+    """
+    consumed: set[tuple[str, str, str]] = set()
+
+    def write(message: str) -> None:
+        if output_fn is None:
+            print(message, file=sys.stdout, flush=True)
+        else:
+            output_fn(message)
+
+    def is_token(value: object) -> bool:
+        return (
+            isinstance(value, str)
+            and bool(value)
+            and len(value.split()) == 1
+        )
+
+    async def present(report: dict) -> None:
+        if not isinstance(report, dict) or not is_token(report.get("report_id")):
+            raise ValueError("offline inventory report has no explicit report_id")
+        items = report.get("items")
+        if not isinstance(items, list):
+            raise ValueError("offline inventory report has no candidate list")
+        for item in items:
+            if not isinstance(item, dict) or not is_token(item.get("candidate_id")):
+                raise ValueError("offline inventory contains an unidentified candidate")
+        write(json.dumps(report, sort_keys=True, indent=2, ensure_ascii=False))
+
+    async def approve(
+        report_id: str, candidate: dict[str, str], action: str
+    ) -> bool:
+        if (
+            not is_token(report_id)
+            or not isinstance(candidate, dict)
+            or not is_token(candidate.get("candidate_id"))
+            or not is_token(action)
+        ):
+            raise ValueError("offline approval identity is incomplete")
+
+        identity = (report_id, candidate["candidate_id"], action)
+        if identity in consumed:
+            raise ValueError("offline approval token was reused")
+
+        expected = ("APPROVE", *identity)
+        declined = ("DECLINE", *identity)
+        prompt = (
+            "Individual decision for "
+            f"report={report_id} candidate={candidate['candidate_id']} action={action}. "
+            "Enter exactly: "
+            f"{' '.join(expected)} "
+            "or the corresponding DECLINE token: "
+            f"{' '.join(declined)}"
+        )
+        reader = input if input_fn is None else input_fn
+        response = await asyncio.to_thread(reader, prompt)
+        if not isinstance(response, str):
+            raise ValueError("offline approval response must be a text token")
+        fields = tuple(response.split())
+        if fields == expected:
+            consumed.add(identity)
+            return True
+        if fields == declined:
+            consumed.add(identity)
+            return False
+        raise ValueError(
+            "offline approval token is absent, malformed, ambiguous, or bound "
+            "to another report, candidate, or action"
+        )
+
+    return present, approve
 
 
 def _compose_selection(config: Mapping[str, object]) -> tuple[str, Path, Path, object, tuple[str, ...]]:
@@ -143,3 +229,52 @@ async def run_offline_administration(
         runner=runner,
     )
     return await runtime(adapter)
+
+
+async def run_offline_reconciliation_administration(
+    config: Mapping[str, object],
+    *,
+    offline_runtime_config,
+    controller_settings,
+    present: Callable[..., Awaitable[None]],
+    approve: Callable[..., Awaitable[bool]],
+    max_inventory_items: int,
+    association_lease_seconds: int,
+    runner: CommandRunner,
+    client_factory=None,
+):
+    """Compose A2's real reconciliation runtime with the selected B adapter.
+
+    ``offline_runtime_config`` and ``controller_settings`` are the concrete
+    A2 ``OfflineRuntimeConfig`` and ``OfflineSettings`` objects. MS3 remains a
+    runtime dependency of the external Linux/WSL administrative process.
+    """
+    runtime_module = importlib.import_module(
+        "src.maintenance.offline_runtime"
+    )
+    runtime_factory = getattr(
+        runtime_module, "build_offline_reconciliation_runtime", None
+    )
+    if not callable(runtime_factory):
+        raise ImportError(
+            "pdfcrudservice A2 runtime factory is unavailable in this process"
+        )
+
+    runtime_options = {
+        "controller_settings": controller_settings,
+        "present": present,
+        "approve": approve,
+        "max_inventory_items": max_inventory_items,
+        "association_lease_seconds": association_lease_seconds,
+    }
+    if client_factory is not None:
+        runtime_options["client_factory"] = client_factory
+    runtime = runtime_factory(offline_runtime_config, **runtime_options)
+    if not callable(runtime):
+        raise TypeError("A2 offline reconciliation factory returned no runtime callable")
+
+    return await run_offline_administration(
+        config,
+        runner=runner,
+        runtime=runtime,
+    )
