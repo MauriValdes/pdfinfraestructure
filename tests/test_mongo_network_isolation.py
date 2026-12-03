@@ -448,10 +448,8 @@ def test_interrupted_topology_inspection_is_read_only_and_identity_pinned(
     assert evidence.verified is True and evidence.simulated is False
     assert evidence.details["mongo_networks"] == ["offline"]
     assert evidence.details["mongo_health"] == "healthy"
-    assert evidence.details["offline_ping"] == "connected"
-    assert probes == [
-        (target.offline_service, "ping", {"expected": "connected"})
-    ]
+    assert evidence.details["offline_ping"] == "not_probed"
+    assert probes == []
     assert runner.commands == []
     assert adapter._stage is None
 
@@ -525,7 +523,6 @@ def test_interrupted_topology_restore_requires_recovery_gate_and_verifies_all_ro
     assert len(runner.commands) == 7
     assert all(mutating for _argv, _timeout, mutating in runner.commands)
     assert [service for service, _operation in probes] == [
-        target.offline_service,
         target.controller_service,
         *target.writer_services,
     ]

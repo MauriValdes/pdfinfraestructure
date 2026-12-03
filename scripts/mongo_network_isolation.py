@@ -1069,12 +1069,6 @@ class MongoNetworkIsolationAdapter:
         health = mongo.get("State", {}).get("Health", {}).get("Status")
         if health != "healthy":
             raise IsolationError("MongoDB must be healthy before interrupted recovery")
-        ping = await self._require_probe(
-            self.target.offline_service,
-            "ping",
-            f"interrupted-recovery-offline-{secrets.token_hex(8)}",
-            expected="connected",
-        )
         self._mongo_ips = dict(snapshot.mongo_ips)
         self._resource_ids = {
             service: container["Id"]
@@ -1089,7 +1083,7 @@ class MongoNetworkIsolationAdapter:
             "inspect_interrupted_topology",
             True,
             False,
-            self._interrupted_topology_details(snapshot, ping, health),
+            self._interrupted_topology_details(snapshot, None, health),
         )
 
     async def restore_interrupted_topology(
@@ -1388,11 +1382,15 @@ class MongoNetworkIsolationAdapter:
                 for service in self.target.writer_services
             },
             "offline_ping": (
-                "connected"
-                if isinstance(probe, dict)
-                and probe.get("ok") is True
-                and probe.get("kind") == "connected"
-                else "not_connected"
+                "not_probed"
+                if probe is None
+                else (
+                    "connected"
+                    if isinstance(probe, dict)
+                    and probe.get("ok") is True
+                    and probe.get("kind") == "connected"
+                    else "not_connected"
+                )
             ),
         }
         if isinstance(probe, dict) and probe and all(

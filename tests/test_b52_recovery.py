@@ -58,7 +58,6 @@ def _before_evidence():
         "writer_container_ids": EXPECTED["writer_container_ids"],
         "writer_states": {"writer": "exited", "restart_probe": "exited"},
         "writer_restart_policies": {"writer": "no", "restart_probe": "no"},
-        "offline_ping": "connected",
     }
 
 

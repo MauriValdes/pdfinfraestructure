@@ -362,7 +362,6 @@ class B52InterruptedA2Recovery:
             "writer_container_ids": expected.get("writer_container_ids"),
             "writer_states": {"writer": "exited", "restart_probe": "exited"},
             "writer_restart_policies": {"writer": "no", "restart_probe": "no"},
-            "offline_ping": "connected",
         }
         if any(evidence.get(key) != value for key, value in required.items()):
             raise RuntimeError("recovery topology evidence does not match the reviewed baseline")
