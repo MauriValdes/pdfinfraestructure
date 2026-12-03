@@ -1623,6 +1623,8 @@ def test_aborted_a2_checkpoint_loader_pins_the_new_ambiguous_run_and_lock(
         "terminal_hash": "27d8aa952a66190d6d9f011cf3f470b4d057ea8f2a896ba194fa7a7f02aaa5eb",
         "abort_sequence": 92,
         "abort_hash": "c1bd9cb4917601d88e92f3325e8c10e0bf9f5cbe4471a958f7af8714504d9be3",
+        "operation": "recover_mongo",
+        "error_type": "IsolationError",
         "owner_pid": 1010890,
     }
     assert expected["mongo_container_id"] == "a" * 64
@@ -1631,3 +1633,59 @@ def test_aborted_a2_checkpoint_loader_pins_the_new_ambiguous_run_and_lock(
     records[-1]["hash"] = "f" * 64
     with pytest.raises(RuntimeError, match="terminal abort checkpoint"):
         stage6_b5_lab_module._load_aborted_a2_recovery_checkpoint(path)
+
+    records[:] = [
+        {
+            "sequence": 90,
+            "run_id": "1d2bb347-b0d6-4b4f-8e27-d61fd1b61b3c",
+            "event": "operation_started",
+            "phase": "mongo_recovered",
+            "operation": "recover_mongo",
+            "hash": "a" * 64,
+            "previous_hash": "0" * 64,
+        },
+        {
+            "sequence": 91,
+            "run_id": "1d2bb347-b0d6-4b4f-8e27-d61fd1b61b3c",
+            "event": "operation_completed",
+            "phase": "mongo_recovered",
+            "operation": "recover_mongo",
+            "hash": "b" * 64,
+            "previous_hash": "a" * 64,
+        },
+        {
+            "sequence": 92,
+            "run_id": "1d2bb347-b0d6-4b4f-8e27-d61fd1b61b3c",
+            "event": "operation_started",
+            "phase": "mongo_recovered",
+            "operation": "inspect_connections",
+            "hash": "c" * 64,
+            "previous_hash": "b" * 64,
+        },
+        {
+            "sequence": 93,
+            "run_id": "1d2bb347-b0d6-4b4f-8e27-d61fd1b61b3c",
+            "event": "operation_outcome_ambiguous",
+            "phase": "mongo_recovered",
+            "operation": "inspect_connections",
+            "error_type": "DockerCommandError",
+            "hash": "d" * 64,
+            "previous_hash": "c" * 64,
+        },
+        {
+            "sequence": 94,
+            "run_id": "1d2bb347-b0d6-4b4f-8e27-d61fd1b61b3c",
+            "event": "run_aborted",
+            "phase": "aborted",
+            "hash": "e" * 64,
+            "previous_hash": "d" * 64,
+        },
+    ]
+    evidence["journal"]["records"] = records
+    path.write_text(json.dumps(evidence), encoding="utf-8")
+    checkpoint, _ = stage6_b5_lab_module._load_aborted_a2_recovery_checkpoint(
+        path
+    )
+    assert checkpoint["operation"] == "inspect_connections"
+    assert checkpoint["error_type"] == "DockerCommandError"
+    assert checkpoint["sequence"] == 92

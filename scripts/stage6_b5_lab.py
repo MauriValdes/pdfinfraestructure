@@ -930,6 +930,15 @@ def _load_aborted_a2_recovery_checkpoint(path: Path) -> tuple[dict, dict]:
     valid_hash = lambda item: isinstance(item, str) and re.fullmatch(
         r"[0-9a-f]{64}", item
     )
+    interrupted_operation = started.get("operation")
+    recover_mongo_completed = any(
+        item.get("event") == "operation_completed"
+        and item.get("phase") == "mongo_recovered"
+        and item.get("operation") == "recover_mongo"
+        for item in evidence_records
+        if item.get("run_id") == run_id
+        and item.get("sequence", -1) < started.get("sequence", -1)
+    )
     if (
         any(
             item.get("run_id") != run_id
@@ -944,14 +953,24 @@ def _load_aborted_a2_recovery_checkpoint(path: Path) -> tuple[dict, dict]:
         or aborted.get("previous_hash") != terminal.get("hash")
         or started.get("event") != "operation_started"
         or started.get("phase") != "mongo_recovered"
-        or started.get("operation") != "recover_mongo"
+        or interrupted_operation not in {"recover_mongo", "inspect_connections"}
         or terminal.get("event") != "operation_outcome_ambiguous"
         or terminal.get("phase") != started.get("phase")
         or terminal.get("operation") != started.get("operation")
-        or terminal.get("error_type") != "IsolationError"
+        or (
+            interrupted_operation == "recover_mongo"
+            and terminal.get("error_type") != "IsolationError"
+        )
+        or (
+            interrupted_operation == "inspect_connections"
+            and (
+                terminal.get("error_type") != "DockerCommandError"
+                or not recover_mongo_completed
+            )
+        )
         or aborted.get("event") != "run_aborted"
     ):
-        raise RuntimeError("fresh evidence checkpoint is not an ambiguous recover_mongo abort")
+        raise RuntimeError("fresh evidence checkpoint is not an approved ambiguous A2 abort")
 
     mounts = mongo.get("mounts")
     writer_ids = {
@@ -1002,6 +1021,8 @@ def _load_aborted_a2_recovery_checkpoint(path: Path) -> tuple[dict, dict]:
         "terminal_hash": terminal["hash"],
         "abort_sequence": aborted["sequence"],
         "abort_hash": aborted["hash"],
+        "operation": interrupted_operation,
+        "error_type": terminal["error_type"],
     }
     if (
         not isinstance(lock_state, dict)

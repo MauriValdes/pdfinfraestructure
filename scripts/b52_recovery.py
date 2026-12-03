@@ -427,9 +427,9 @@ class B52AbortedA2Recovery(B52InterruptedA2Recovery):
 
     Unlike an interrupted stale-active lock, this case starts from the
     released lock history written by OfflineMaintenance. It reacquires the
-    standard operator lock before inspection/restoration, accepts only the
-    reviewed terminal ``recover_mongo`` ambiguity plus ``run_aborted``, and
-    never retries that operation.
+    standard operator lock before inspection/restoration, accepts only a
+    reviewed terminal ambiguity in ``recover_mongo`` or
+    ``inspect_connections`` plus ``run_aborted``, and never retries it.
     """
 
     RECOVERY_CONFIRMATION = "I_APPROVE_B52_ABORTED_A2_TOPOLOGY_RECOVERY"
@@ -554,7 +554,12 @@ class B52AbortedA2Recovery(B52InterruptedA2Recovery):
             "topology_verified": True,
             "journal_checkpoint": recovery_checkpoint,
             "lock_state": "released",
-            "recover_mongo_outcome": "ambiguous_not_successful",
+            "interrupted_operation": checkpoint.get("operation", "recover_mongo"),
+            "recover_mongo_outcome": (
+                "ambiguous_not_successful"
+                if checkpoint.get("operation", "recover_mongo") == "recover_mongo"
+                else "completed"
+            ),
         }
 
     @staticmethod
@@ -586,13 +591,27 @@ class B52AbortedA2Recovery(B52InterruptedA2Recovery):
             or started.get("hash") != checkpoint["hash"]
             or started.get("event") != "operation_started"
             or started.get("phase") != "mongo_recovered"
-            or started.get("operation") != "recover_mongo"
+            or checkpoint.get("operation", "recover_mongo")
+            not in {"recover_mongo", "inspect_connections"}
+            or started.get("operation")
+            != checkpoint.get("operation", "recover_mongo")
             or terminal is None
             or terminal.get("run_id") != checkpoint["run_id"]
             or terminal.get("hash") != checkpoint["terminal_hash"]
             or terminal.get("event") != "operation_outcome_ambiguous"
             or terminal.get("phase") != started["phase"]
             or terminal.get("operation") != started["operation"]
+            or (
+                started.get("operation") == "inspect_connections"
+                and not any(
+                    item.get("run_id") == checkpoint["run_id"]
+                    and item.get("event") == "operation_completed"
+                    and item.get("phase") == "mongo_recovered"
+                    and item.get("operation") == "recover_mongo"
+                    and item.get("sequence", -1) < started.get("sequence", -1)
+                    for item in records
+                )
+            )
             or aborted is None
             or aborted.get("run_id") != checkpoint["run_id"]
             or aborted.get("hash") != checkpoint["abort_hash"]
