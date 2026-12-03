@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import re
+import hashlib
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -434,6 +435,7 @@ def test_build_b52_operations_binds_restore_to_the_isolated_target_compose(
     assert all(call[2]["compose_file"] == lab.TARGET_COMPOSE for call in calls)
     assert restore_kwargs["network_name"] == f"{lab.TARGET_PROJECT}_restore_internal"
     assert restore_kwargs["backup_root"] == lab.BACKUP_INPUT
+    assert restore_kwargs["expected_backup_database"] == "b5_source_data"
     assert restore_kwargs["docker"] == lab.DOCKER
     assert restore_kwargs["docker_socket"] == str(lab.DOCKER_SOCKET)
 
@@ -770,7 +772,7 @@ def test_a2_topology_restore_gate_finds_report_run_before_safe_preflight_abort(
             )
 
 
-def test_a2_topology_restore_gate_accepts_only_closed_prepublication_a3_failure(
+def test_a2_topology_restore_gate_preserves_published_failed_a3_artifact(
     tmp_path,
 ):
     from types import SimpleNamespace
@@ -790,6 +792,34 @@ def test_a2_topology_restore_gate_accepts_only_closed_prepublication_a3_failure(
     temporary_dir = tmp_path / "private-tmp"
     backup_dir.mkdir()
     temporary_dir.mkdir()
+    failed_artifact = backup_dir / "backup-failed-a3"
+    failed_artifact.mkdir()
+    archive_bytes = b"published-but-not-approved"
+    archive_sha256 = hashlib.sha256(archive_bytes).hexdigest()
+    (failed_artifact / "archive.archive").write_bytes(archive_bytes)
+    manifest_bytes = json.dumps(
+        {
+            "run_id": "a3-failed",
+            "database": "b5_source_data",
+            "sha256": archive_sha256,
+            "size_bytes": len(archive_bytes),
+        }
+    ).encode()
+    (failed_artifact / "manifest.json").write_bytes(manifest_bytes)
+    successful_artifact = backup_dir / "backup-successful-a3"
+    successful_artifact.mkdir()
+    successful_archive = b"new-successful-a3"
+    successful_sha256 = hashlib.sha256(successful_archive).hexdigest()
+    (successful_artifact / "archive.archive").write_bytes(successful_archive)
+    successful_manifest_bytes = json.dumps(
+        {
+            "run_id": "a3-successful",
+            "database": "b5_source_data",
+            "sha256": successful_sha256,
+            "size_bytes": len(successful_archive),
+        }
+    ).encode()
+    (successful_artifact / "manifest.json").write_bytes(successful_manifest_bytes)
     a2 = [
         {"run_id": "a2-run", "event": "run_started"},
         {"run_id": "a2-run", "event": "offline_window_opened"},
@@ -894,9 +924,22 @@ def test_a2_topology_restore_gate_accepts_only_closed_prepublication_a3_failure(
             },
             {
                 "run_id": "a3-failed",
+                "event": "backup_dump_started",
+                "phase": "backup",
+                "database": "b5_source_data",
+            },
+            {
+                "run_id": "a3-failed",
+                "event": "backup_dump_completed",
+                "phase": "backup",
+                "database": "b5_source_data",
+                "bytes_written": len(archive_bytes),
+            },
+            {
+                "run_id": "a3-failed",
                 "event": "backup_run_failed",
                 "phase": "backup",
-                "exception_type": "FileNotFoundError",
+                "exception_type": "ValueError",
             },
             {
                 "run_id": "a3-failed",
@@ -905,13 +948,57 @@ def test_a2_topology_restore_gate_accepts_only_closed_prepublication_a3_failure(
             },
         )
     )
-    records = [*a2, *aborted_a3, *failed_a3]
+    previous_destination_failure = [
+        {
+            **record,
+            "run_id": "a3-previous-destination-failure",
+            **(
+                {"exception_type": "FileNotFoundError"}
+                if record.get("event") == "backup_run_failed"
+                else {}
+            ),
+        }
+        for record in failed_a3
+        if record.get("event")
+        not in {"backup_dump_started", "backup_dump_completed"}
+    ]
+    successful_a3 = []
+    for record in failed_a3:
+        successful_record = {**record, "run_id": "a3-successful"}
+        if record.get("event") == "backup_run_failed":
+            successful_record.pop("exception_type", None)
+            successful_record.update(
+                event="backup_run_completed",
+                backup=successful_artifact.name,
+            )
+        elif record.get("event") == "backup_dump_completed":
+            successful_record["bytes_written"] = len(successful_archive)
+        successful_a3.append(successful_record)
+    records = [
+        *a2,
+        *aborted_a3,
+        *previous_destination_failure,
+        *failed_a3,
+        *successful_a3,
+    ]
     kwargs = {
         "journal_path": journal_path,
         "lock_path": lock_path,
         "read_journal": lambda _path: records,
         "read_lock_state": lambda _content: {"state": "released"},
         "backup_storage_paths": (backup_dir, temporary_dir),
+        "preserved_failed_backup": (
+            failed_artifact,
+            "a3-failed",
+            archive_sha256,
+            hashlib.sha256(manifest_bytes).hexdigest(),
+        ),
+        "preserved_successful_backup": (
+            successful_artifact,
+            "a3-successful",
+            successful_sha256,
+            hashlib.sha256(successful_manifest_bytes).hexdigest(),
+        ),
     }
 
     assert _validate_a2_topology_restore_gate(result, **kwargs) == (
@@ -921,7 +1008,7 @@ def test_a2_topology_restore_gate_accepts_only_closed_prepublication_a3_failure(
 
     unsafe_records = (
         [*records[:-2], {**records[-2], "exception_type": "RuntimeError"}, records[-1]],
-        [*records[:-2], {**records[-2], "event": "backup_run_completed"}, records[-1]],
+        [*records[:-2], {**records[-2], "event": "backup_run_failed"}, records[-1]],
         [*records[:-1], {**records[-1], "event": "run_aborted"}],
         [*records, {"run_id": "a3-failed", "event": "backup_dump_completed"}],
     )

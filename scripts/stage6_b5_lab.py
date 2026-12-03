@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -31,7 +32,7 @@ DOCKER = shutil.which("docker") or "/usr/bin/docker"
 DOCKER_HOST = "unix:///run/docker-stage6/docker.sock"
 DOCKER_SOCKET = Path(DOCKER_HOST.removeprefix("unix://"))
 STATE = Path.home() / ".local" / "share" / "pdfinfraestructure" / "b5-2-execution"
-MS3_COMMIT = "8fa37e1649d07cb830938c8eaed396ea1df645a4"
+MS3_COMMIT = "25b03a57898829a8ac6b974d23ac1b6d2699ebdf"
 MS3_CHECKOUT = ROOT.parent / "pdfcrudservice"
 MS3_SOURCE = STATE / f"ms3-{MS3_COMMIT[:7]}"
 MS3_RUNTIME = STATE / "ms3-runtime"
@@ -658,6 +659,8 @@ def _validate_a2_topology_restore_gate(
     read_journal,
     read_lock_state,
     backup_storage_paths: tuple[Path, ...] = (),
+    preserved_failed_backup: tuple[Path, str, str, str] | None = None,
+    preserved_successful_backup: tuple[Path, str, str, str] | None = None,
 ) -> tuple[str, str]:
     if not callable(getattr(result, "to_dict", None)):
         raise RuntimeError("A2 result is missing its typed public report")
@@ -771,7 +774,7 @@ def _validate_a2_topology_restore_gate(
                 later_runs.append([record])
             else:
                 later_runs[-1].append(record)
-        if len(later_runs) > 2 or len(
+        if len(later_runs) > 4 or len(
             {group[0].get("run_id") for group in later_runs}
         ) != len(later_runs):
             raise RuntimeError(
@@ -829,30 +832,85 @@ def _validate_a2_topology_restore_gate(
                 ("offline_window_closed", "reconcile", None),
             )
         )
+        published_backup_failure = failed_backup.copy()
+        published_backup_failure[-2:-1] = [
+            ("backup_dump_started", "backup", None),
+            ("backup_dump_completed", "backup", None),
+            ("backup_run_failed", "backup", None),
+        ]
+        successful_backup_run = failed_backup.copy()
+        successful_backup_run[-2:-1] = [
+            ("backup_dump_started", "backup", None),
+            ("backup_dump_completed", "backup", None),
+            ("backup_run_completed", "backup", None),
+        ]
         preflight_pattern = [
             ("run_started", "preflight", None),
             ("operation_started", "preflight", "validate_preconditions"),
             ("operation_outcome_ambiguous", "preflight", "validate_preconditions"),
             ("run_aborted", "aborted", None),
         ]
-        if len(later_runs) == 2:
+        if len(later_runs) == 4:
             allowed_run_patterns = [
                 ("preflight_abort", preflight_pattern),
                 ("backup_destination_failure", failed_backup),
+                (
+                    "published_backup_validation_failure",
+                    published_backup_failure,
+                ),
+                ("successful_a3", successful_backup_run),
             ]
+        elif len(later_runs) == 3:
+            allowed_run_patterns = [
+                ("preflight_abort", preflight_pattern),
+                ("backup_destination_failure", failed_backup),
+                (
+                    "published_backup_validation_failure",
+                    published_backup_failure,
+                ),
+            ]
+        elif len(later_runs) == 2:
+            first_shape = [
+                (record.get("event"), record.get("phase"), record.get("operation"))
+                for record in later_runs[0]
+            ]
+            second_shape = [
+                (record.get("event"), record.get("phase"), record.get("operation"))
+                for record in later_runs[1]
+            ]
+            if first_shape == preflight_pattern and second_shape == published_backup_failure:
+                allowed_run_patterns = [
+                    ("preflight_abort", preflight_pattern),
+                    (
+                        "published_backup_validation_failure",
+                        published_backup_failure,
+                    ),
+                ]
+            else:
+                allowed_run_patterns = [
+                    ("preflight_abort", preflight_pattern),
+                    ("backup_destination_failure", failed_backup),
+                ]
         elif len(later_runs) == 1:
             single_run_shape = [
                 (record.get("event"), record.get("phase"), record.get("operation"))
                 for record in later_runs[0]
             ]
+            published_failure = single_run_shape == published_backup_failure
             allowed_run_patterns = [
                 (
                     "preflight_abort"
                     if single_run_shape == preflight_pattern
-                    else "backup_destination_failure",
+                    else (
+                        "published_backup_validation_failure"
+                        if published_failure
+                        else "backup_destination_failure"
+                    ),
                     preflight_pattern
                     if single_run_shape == preflight_pattern
-                    else failed_backup,
+                    else (
+                        published_backup_failure if published_failure else failed_backup
+                    ),
                 )
             ]
         else:
@@ -882,7 +940,14 @@ def _validate_a2_topology_restore_gate(
                     )
             else:
                 if (
-                    later_run[-2].get("exception_type") != "FileNotFoundError"
+                    (
+                        pattern == "backup_destination_failure"
+                        and later_run[-2].get("exception_type") != "FileNotFoundError"
+                    )
+                    or (
+                        pattern == "published_backup_validation_failure"
+                        and later_run[-2].get("exception_type") != "ValueError"
+                    )
                     or any(
                         record.get("verified") is not True
                         or record.get("simulated") is not False
@@ -893,8 +958,100 @@ def _validate_a2_topology_restore_gate(
                     raise RuntimeError(
                         "journal has unsafe records after A2; refusing topology restoration"
                     )
+                if pattern in {
+                    "published_backup_validation_failure",
+                    "successful_a3",
+                }:
+                    preserved_backup = (
+                        preserved_failed_backup
+                        if pattern == "published_backup_validation_failure"
+                        else preserved_successful_backup
+                    )
+                    if preserved_backup is None:
+                        raise RuntimeError(
+                            "A3 artifact identity is not pinned; "
+                            "refusing topology restoration"
+                        )
+                    (
+                        artifact,
+                        expected_run_id,
+                        expected_sha256,
+                        expected_manifest_sha256,
+                    ) = preserved_backup
+                    try:
+                        manifest_bytes = (artifact / "manifest.json").read_bytes()
+                        manifest = json.loads(manifest_bytes)
+                        archive = artifact / "archive.archive"
+                        archive_size = archive.stat().st_size
+                        archive_hash = hashlib.sha256(archive.read_bytes()).hexdigest()
+                    except (OSError, ValueError) as error:
+                        raise RuntimeError(
+                            "failed A3 artifact cannot be verified; "
+                            "refusing topology restoration"
+                        ) from error
+                    dump_events = [
+                        record
+                        for record in later_run
+                        if record.get("event") == "backup_dump_completed"
+                    ]
+                    terminal_event = (
+                        "backup_run_completed"
+                        if pattern == "successful_a3"
+                        else "backup_run_failed"
+                    )
+                    if (
+                        len(dump_events) != 1
+                        or later_run[-3].get("run_id") != expected_run_id
+                        or dump_events[0].get("run_id") != expected_run_id
+                        or dump_events[0].get("database") != manifest.get("database")
+                        or dump_events[0].get("bytes_written") != archive_size
+                        or manifest.get("run_id") != expected_run_id
+                        or manifest.get("sha256") != expected_sha256
+                        or hashlib.sha256(manifest_bytes).hexdigest()
+                        != expected_manifest_sha256
+                        or archive_hash != expected_sha256
+                        or manifest.get("size_bytes") != archive_size
+                        or not artifact.is_dir()
+                        or artifact.is_symlink()
+                        or later_run[-2].get("event") != terminal_event
+                        or (
+                            pattern == "successful_a3"
+                            and (
+                                later_run[-2].get("backup") != artifact.name
+                                or "exception_type" in later_run[-2]
+                            )
+                        )
+                        or {entry.name for entry in artifact.iterdir()}
+                        != {"manifest.json", "archive.archive"}
+                    ):
+                        raise RuntimeError(
+                            "failed A3 artifact identity or integrity changed; "
+                            "refusing topology restoration"
+                        )
         for path in backup_storage_paths:
             path = Path(path)
+            preserved_artifacts = {
+                backup[0].resolve()
+                for backup in (
+                    preserved_failed_backup,
+                    preserved_successful_backup,
+                )
+                if backup is not None
+            }
+            if preserved_artifacts and path.resolve() in {
+                artifact.parent for artifact in preserved_artifacts
+            }:
+                if (
+                    not path.is_dir()
+                    or path.is_symlink()
+                    or {entry.resolve() for entry in path.iterdir()}
+                    != preserved_artifacts
+                ):
+                    raise RuntimeError(
+                        "backup storage contains unexpected artifacts; "
+                        "refusing topology restoration"
+                    )
+                continue
             try:
                 info = path.lstat()
             except FileNotFoundError:
@@ -916,6 +1073,7 @@ async def restore_source_topology_after_a2(
     result,
     *,
     runner,
+    successful_backup: tuple[Path, str, str, str] | None = None,
 ) -> dict:
     """Re-enable the source only after a cleanly completed, closed A2 cycle."""
     import importlib
@@ -935,6 +1093,14 @@ async def restore_source_topology_after_a2(
             STATE / "backups",
             STATE / "private-tmp",
         ),
+        preserved_failed_backup=(
+            BACKUP_INPUT
+            / "backup-20261203T213020.765318Z-f0726aa6-9e59-46b5-8686-c38f27f7ff48",
+            "f0726aa6-9e59-46b5-8686-c38f27f7ff48",
+            "f0f527c1f0983a80a1128bc1896f537a63f7d6d04ce29a919bafe29002e97d82",
+            "11b7bd41568f845d01c404974b2e29adc36dbf4aab9dce8f8044bef7cb45496a",
+        ),
+        preserved_successful_backup=successful_backup,
     )
 
     confirmation = (
@@ -1623,6 +1789,7 @@ def build_b52_operations(*, operator_uid=None, operator_gid=None):
         restore_uri=env["STAGE6_RESTORE_URI"],
         validation_uri=env["STAGE6_VALIDATION_URI"],
         backup_root=BACKUP_INPUT,
+        expected_backup_database=identity.source_database,
         lock_path=shared_state / "restore.lock",
         evidence_path=shared_state / "restore-evidence.json",
         report_path=shared_state / "validation-report.json",

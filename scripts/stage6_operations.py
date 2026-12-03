@@ -417,6 +417,7 @@ def build_b5_restore_operations(
     restore_uri,
     validation_uri,
     backup_root,
+    expected_backup_database="processed_pdfs",
     lock_path,
     evidence_path,
     report_path,
@@ -536,6 +537,7 @@ def build_b5_restore_operations(
         evidence_path=evidence_path,
         allowlist=allowlist,
         database_allowlist={identity.restore_database},
+        expected_backup_database=expected_backup_database,
         runner=restore_runner,
     )
     return runtime_module.BackupRestoreWorkflow(
