@@ -377,6 +377,26 @@ esa variable del entorno del proceso writer. Ninguno de estos pasos activa
 operaciones ni valida conectividad efectiva: la integración conjunta B5 sigue
 siendo obligatoria.
 
+La composición externa B4.2 está en `scripts/stage6_operations.py`:
+`run_offline_backup_once(...)` y `run_offline_backup_scheduler(...)` delegan en
+A3 y comparten los paths de lock/journal de A2; el scheduler sigue sujeto a
+`STAGE6_BACKUP_ENABLED=false`. Para A4, construya
+`EffectiveRestorePreflightProvider(observer=..., allowlist=...)`,
+`EffectiveRestoreValidationPreflight(observer=...)` y
+`build_backup_restore_workflow(...)`; el validador se crea con
+`build_restored_mongo_validator_factory(...)` y una URI/identidad read-only
+distinta de la identidad de restore.
+
+B4.2 no incluye un observador live para asociar el UUID de restore a sus
+contenedores/redes reales ni para observar escritores, estado vacío y bloqueo
+del origen desde el contexto restore. Por ello no hay observer por defecto:
+si B5 no inyecta un collector que produzca `RestorePreflightObservation` y
+lecturas de validación completas, restore y validación fallan cerrados. No
+construya esa evidencia desde `.env`. Los UUID allowlisted, URI read-only,
+permisos mínimos, datos de red/Compose y paths compartidos se deben confirmar
+en B5 antes de cualquier operación real; los dos puntos de entrada de backup
+y las factories A4 no se ejecutan durante la preparación B4.2.
+
 Compruebe también que la misma cuenta no puede listar colecciones de
 `pdf_database_dev`. Se acepta únicamente el código MongoDB 13 (`Unauthorized`),
 tanto si el comando devuelve ese resultado como si `mongosh` lanza una
