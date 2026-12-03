@@ -802,6 +802,49 @@ def test_docker_runner_redacts_uri_and_password_from_execution_errors(
     assert raw_password not in caplog.text
 
 
+def test_docker_runner_persists_private_sanitized_exit_evidence(
+    tmp_path, monkeypatch
+):
+    import scripts.mongo_network_isolation as isolation_module
+    from scripts.mongo_network_isolation import DockerCommandError
+
+    uri = "mongodb://inspector:private-pass@mongo:27017/admin?authSource=admin"
+    evidence_path = tmp_path / "private" / "docker-command-error.json"
+
+    class Process:
+        returncode = 125
+
+        async def communicate(self):
+            return b"", f"denied for {uri}; password=private-pass".encode()
+
+    async def create_subprocess_exec(*_argv, **_kwargs):
+        return Process()
+
+    monkeypatch.setattr(
+        isolation_module.asyncio,
+        "create_subprocess_exec",
+        create_subprocess_exec,
+    )
+    runner = DockerCommandRunner(
+        env={"STAGE6_INSPECTOR_URI": uri},
+        error_evidence_path=evidence_path,
+    )
+
+    with pytest.raises(DockerCommandError) as raised:
+        asyncio.run(runner.run(("docker", "exec", "--env", "MONGO_URI"), timeout=1))
+
+    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    assert evidence["exit_code"] == 125
+    assert evidence["stderr"] == (
+        "denied for [MONGODB_URI_REDACTED] password=[SECRET_REDACTED]"
+    )
+    assert raised.value.exit_code == 125
+    assert raised.value.sanitized_stderr == evidence["stderr"]
+    assert evidence_path.stat().st_mode & 0o777 == 0o600
+    assert uri not in evidence_path.read_text(encoding="utf-8")
+    assert "private-pass" not in str(raised.value)
+
+
 def test_preconditions_match_controller_pre_and_post_drain_phase(tmp_path, monkeypatch):
     target = make_target(tmp_path)
     adapter = MongoNetworkIsolationAdapter(target, runner=FakeRunner())
@@ -1266,6 +1309,10 @@ def test_inspect_connections_rejects_captured_residual_hello_clients_with_saniti
         f"{target.project}_{target.offline_network}"
     ] = {"IPAddress": "172.24.0.3"}
     snapshot.mongo_ips[target.offline_network] = "172.24.0.2"
+    inspector_uri = (
+        "mongodb://pdf_mongo_inspector:inspector-secret@mongo:27017/admin"
+        "?authSource=admin&directConnection=true"
+    )
     runner = FakeRunner(
         json.dumps(
             {
@@ -1276,8 +1323,10 @@ def test_inspect_connections_rejects_captured_residual_hello_clients_with_saniti
             }
         )
     )
+    runner.env = {"STAGE6_INSPECTOR_URI": inspector_uri}
     adapter = MongoNetworkIsolationAdapter(target, runner=runner)
     adapter._stage = "offline"
+    adapter._resource_ids[target.offline_service] = "c" * 64
 
     async def offline_snapshot():
         return snapshot
@@ -1291,5 +1340,44 @@ def test_inspect_connections_rejects_captured_residual_hello_clients_with_saniti
     assert "observed=['172.22.0.3', '172.23.0.2', '172.23.0.3', '172.24.0.3']" in message
     assert "allowed=['127.0.0.1', '172.24.0.3', '::1']" in message
     assert "unexpected=['172.22.0.3', '172.23.0.2', '172.23.0.3']" in message
-    assert "census" in runner.commands[0][0]
+    assert runner.commands[0][0][:9] == (
+        "docker",
+        "exec",
+        "--env",
+        "MONGO_URI",
+        "c" * 64,
+        "python",
+        "/lab/probe.py",
+        "once",
+        "census",
+    )
+    assert runner.commands[0][0][9].startswith("census-")
     assert runner.commands[0][2] is False
+    assert inspector_uri not in runner.commands[0][0]
+
+
+def test_inspect_connections_rejects_non_inspector_identity_before_docker(tmp_path):
+    target = make_target(tmp_path)
+    runner = FakeRunner(
+        json.dumps(
+            {
+                "ok": True,
+                "kind": "census",
+                "scope": "active_operations_only",
+                "clients": [],
+            }
+        )
+    )
+    runner.env = {
+        "STAGE6_INSPECTOR_URI":
+            "mongodb://pdf_ms3_app:application-secret@mongo:27017/admin"
+            "?authSource=admin&directConnection=true"
+    }
+    adapter = MongoNetworkIsolationAdapter(target, runner=runner)
+    adapter._stage = "offline"
+    adapter._resource_ids[target.offline_service] = "c" * 64
+
+    with pytest.raises(IsolationError, match="inspector identity"):
+        asyncio.run(adapter.inspect_connections())
+
+    assert runner.commands == []

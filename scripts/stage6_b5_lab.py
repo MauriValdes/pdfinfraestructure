@@ -1372,7 +1372,11 @@ def build_b52_operations(*, operator_uid=None, operator_gid=None):
             **os.environ,
             "DOCKER_HOST": DOCKER_HOST,
             "MONGO_URI": backup_config.request.uri,
-        }
+            "STAGE6_INSPECTOR_URI": _read_env(
+                STATE / "source.env"
+            )["STAGE6_INSPECTOR_URI"],
+        },
+        error_evidence_path=SHARED_STATE / "docker-command-error.json",
     )
     env_file = STATE / "target.env"
     context_env = CONTEXT_ENV

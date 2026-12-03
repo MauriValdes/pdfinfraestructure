@@ -21,7 +21,7 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol, Sequence
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
@@ -84,6 +84,17 @@ class ProbeFailure(IsolationError):
 
 class DockerCommandError(IsolationError):
     """Docker returned an unambiguous non-zero command result."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        exit_code: int | None = None,
+        sanitized_stderr: str = "",
+    ):
+        self.exit_code = exit_code
+        self.sanitized_stderr = sanitized_stderr
+        super().__init__(message)
 
 
 class AmbiguousDockerOperation(IsolationError):
@@ -363,8 +374,16 @@ def build_isolation_target(
 class DockerCommandRunner:
     """Bounded subprocess runner; timeout/cancellation never implies rollback."""
 
-    def __init__(self, *, env: dict[str, str] | None = None):
+    def __init__(
+        self,
+        *,
+        env: dict[str, str] | None = None,
+        error_evidence_path: Path | None = None,
+    ):
         self.env = dict(os.environ if env is None else env)
+        self.error_evidence_path = (
+            Path(error_evidence_path) if error_evidence_path is not None else None
+        )
         secrets_to_redact = {
             value
             for key, value in self.env.items()
@@ -425,11 +444,51 @@ class DockerCommandRunner:
         if process.returncode != 0:
             error_type = AmbiguousDockerOperation if mutating else DockerCommandError
             qualifier = "may have taken effect" if mutating else "failed"
-            raise error_type(
+            message = (
                 f"Docker command {qualifier} (exit {process.returncode}): "
                 f"{decoded_err[-400:]}"
             )
+            if error_type is DockerCommandError:
+                error = DockerCommandError(
+                    message,
+                    exit_code=process.returncode,
+                    sanitized_stderr=decoded_err[-400:],
+                )
+                self._write_error_evidence(error)
+                raise error
+            raise error_type(message)
         return decoded_out.strip()
+
+    def _write_error_evidence(self, error: DockerCommandError) -> None:
+        path = self.error_evidence_path
+        if path is None:
+            return
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        payload = json.dumps(
+            {
+                "error_type": type(error).__name__,
+                "exit_code": error.exit_code,
+                "stderr": error.sanitized_stderr,
+                "captured_at": time.time(),
+            },
+            sort_keys=True,
+        ) + "\n"
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            0o600,
+        )
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                stream.write(payload)
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, path)
+        finally:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
 
     async def _stop_process(self, process: asyncio.subprocess.Process) -> None:
         if process.returncode is not None:
@@ -1907,14 +1966,48 @@ class MongoNetworkIsolationAdapter:
         self._ensure_unblocked()
         if self._stage != "offline":
             raise IsolationError("connection census requires offline-only networking")
+        runner_env = getattr(self.runner, "env", {})
+        inspector_uri = (
+            runner_env.get("STAGE6_INSPECTOR_URI")
+            if isinstance(runner_env, Mapping)
+            else None
+        )
+        try:
+            parsed_uri = urlsplit(inspector_uri) if isinstance(inspector_uri, str) else None
+            auth_source = (
+                parse_qs(parsed_uri.query).get("authSource", [None])[0]
+                if parsed_uri is not None
+                else None
+            )
+        except ValueError:
+            parsed_uri = None
+            auth_source = None
+        if (
+            parsed_uri is None
+            or parsed_uri.scheme != "mongodb"
+            or parsed_uri.hostname != "mongo"
+            or parsed_uri.port != 27017
+            or parsed_uri.username != "pdf_mongo_inspector"
+            or not parsed_uri.password
+            or parsed_uri.path != "/admin"
+            or auth_source != "admin"
+        ):
+            raise IsolationError("connection census requires the configured inspector identity")
         snapshot = await self._snapshot()
         self._validate_snapshot(snapshot, "offline")
+        container_id = self._resource_ids.get(self.target.offline_service)
+        if not isinstance(container_id, str) or not _CONTAINER_ID.fullmatch(container_id):
+            raise IsolationError(
+                "connection census requires a preflight-bound offline container identity"
+            )
         result = json.loads(
             await self._run(
-                self._compose(
+                (
+                    "docker",
                     "exec",
-                    "-T",
-                    self.target.offline_service,
+                    "--env",
+                    "MONGO_URI",
+                    container_id,
                     *self.target.probe_command,
                     "once",
                     "census",

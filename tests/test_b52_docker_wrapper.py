@@ -13,6 +13,10 @@ ROOT = Path(__file__).resolve().parents[1]
 CLI_WRAPPER = ROOT / "scripts" / "b52_docker_cli.sh"
 PRIVILEGED_WRAPPER = ROOT / "scripts" / "b52_docker_privileged.sh"
 URI = "mongodb://probe-user:test-secret@mongo:27017/isolation_lab?authSource=isolation_lab"
+INSPECTOR_URI = (
+    "mongodb://pdf_mongo_inspector:inspector-secret@mongo:27017/admin"
+    "?authSource=admin&directConnection=true"
+)
 PROJECT = "b52-execution-source-20261203"
 CONTAINER_ID = "a" * 64
 MONGO_ID = "b" * 64
@@ -31,13 +35,17 @@ record = __RECORD_PATH__
 project = __PROJECT__
 container_id = __CONTAINER_ID__
 mongo_id = __MONGO_ID__
+inspector_uri = __INSPECTOR_URI__
 reported_project = __REPORTED_PROJECT__
 reported_service = __REPORTED_SERVICE__
 
 def save_exec():
     safe = {
         "has_expected_uri": os.environ.get("MONGO_URI") == __URI__,
+        "has_inspector_uri": os.environ.get("MONGO_URI") == inspector_uri,
         "uri_in_argv": any(__URI__ in item for item in argv),
+        "inspector_uri_in_argv": any(inspector_uri in item for item in argv),
+        "argv": argv,
         "other_secret_in_env": "B52_TEST_OTHER_SECRET" in os.environ,
         "unexpected_env_names": sorted(
             set(os.environ) - {"PATH", "HOME", "DOCKER_HOST", "MONGO_URI", "LC_CTYPE"}
@@ -69,7 +77,10 @@ elif argv and argv[0] == "exec":
     if "-T" in argv:
         sys.stderr.write("docker exec: unknown flag: -T\n")
         raise SystemExit(125)
-    print("probe-ok")
+    if "census" in argv:
+        print('{"ok":true,"kind":"census","scope":"active_operations_only","clients":[]}')
+    else:
+        print("probe-ok")
 else:
     save_exec()
     print("docker-ok")
@@ -99,6 +110,7 @@ def wrapper_harness(tmp_path):
         .replace("__PROJECT__", repr(PROJECT))
         .replace("__CONTAINER_ID__", repr(CONTAINER_ID))
         .replace("__MONGO_ID__", repr(MONGO_ID))
+        .replace("__INSPECTOR_URI__", repr(INSPECTOR_URI))
         .replace("__REPORTED_PROJECT__", repr(PROJECT))
         .replace("__REPORTED_SERVICE__", repr("offline"))
         .replace("__URI__", repr(URI)),
@@ -153,12 +165,73 @@ def test_offline_probe_passes_only_uri_through_minimal_environment(wrapper_harne
     observation = json.loads(record.read_text(encoding="utf-8"))
     assert observation == {
         "has_expected_uri": True,
+        "has_inspector_uri": False,
         "uri_in_argv": False,
+        "inspector_uri_in_argv": False,
+        "argv": [
+            "exec",
+            "--env",
+            "MONGO_URI",
+            CONTAINER_ID,
+            "python",
+            "/lab/probe.py",
+            "once",
+            "ping",
+            "recovery-ready-a1b2c3d4",
+        ],
         "other_secret_in_env": False,
         "unexpected_env_names": [],
     }
     assert URI not in result.stdout
     assert URI not in result.stderr
+
+
+def test_census_uses_inspector_uri_and_only_allowlisted_census_argv(wrapper_harness):
+    cli, record = wrapper_harness
+    result = subprocess.run(
+        [
+            str(cli),
+            "exec",
+            "--env",
+            "MONGO_URI",
+            CONTAINER_ID,
+            "python",
+            "/lab/probe.py",
+            "once",
+            "census",
+            "census-a1b2c3d4",
+        ],
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "STAGE6_INSPECTOR_URI": INSPECTOR_URI,
+            "MONGO_URI": URI,
+            "B52_TEST_OTHER_SECRET": "must-not-pass",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+
+    assert result.returncode == 0, result.stderr
+    observation = json.loads(record.read_text(encoding="utf-8"))
+    assert observation["has_inspector_uri"] is True
+    assert observation["has_expected_uri"] is False
+    assert observation["inspector_uri_in_argv"] is False
+    assert observation["uri_in_argv"] is False
+    assert observation["unexpected_env_names"] == []
+    assert observation["argv"] == [
+        "exec",
+        "--env",
+        "MONGO_URI",
+        CONTAINER_ID,
+        "python",
+        "/lab/probe.py",
+        "once",
+        "census",
+        "census-a1b2c3d4",
+    ]
+    assert INSPECTOR_URI not in result.stdout + result.stderr
 
 
 def test_legacy_compose_exec_t_form_is_rejected_before_docker(wrapper_harness):
@@ -280,6 +353,7 @@ def test_probe_wrapper_rejects_wrong_container_project(wrapper_harness, tmp_path
         fake_docker_source.replace("__PROJECT__", repr(PROJECT))
         .replace("__CONTAINER_ID__", repr(CONTAINER_ID))
         .replace("__MONGO_ID__", repr(MONGO_ID))
+        .replace("__INSPECTOR_URI__", repr(INSPECTOR_URI))
         .replace("__REPORTED_PROJECT__", repr("unapproved-project"))
         .replace("__REPORTED_SERVICE__", repr("offline"))
         .replace("__URI__", repr(URI))
@@ -324,7 +398,10 @@ def test_normal_docker_commands_keep_uri_and_other_env_out(wrapper_harness):
     observation = json.loads(record.read_text(encoding="utf-8"))
     assert observation == {
         "has_expected_uri": False,
+        "has_inspector_uri": False,
         "uri_in_argv": False,
+        "inspector_uri_in_argv": False,
+        "argv": ["image", "inspect", "mongo:8.0.38"],
         "other_secret_in_env": False,
         "unexpected_env_names": [],
     }

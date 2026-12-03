@@ -20,16 +20,24 @@ run_docker() {
         "$DOCKER" --host "$DOCKER_HOST" "$@"
 }
 
-if [ "${1-}" = "--offline-probe-secret" ]; then
+if [ "${1-}" = "--offline-probe-secret" ] ||
+   [ "${1-}" = "--offline-census-secret" ]; then
+    secret_mode=$1
     shift
-    [ "$#" -eq 9 ] || [ "$#" -eq 10 ] || reject
+    if [ "$secret_mode" = "--offline-probe-secret" ]; then
+        [ "$#" -eq 9 ] || [ "$#" -eq 10 ] || reject
+        expected_operation=ping
+    else
+        [ "$#" -eq 9 ] || reject
+        expected_operation=census
+    fi
     [ "$1" = "exec" ] &&
         [ "$2" = "--env" ] &&
         [ "$3" = "MONGO_URI" ] &&
         [ "$5" = "python" ] &&
         [ "$6" = "/lab/probe.py" ] &&
         [ "$7" = "once" ] &&
-        [ "$8" = "ping" ] || reject
+        [ "$8" = "$expected_operation" ] || reject
 
     container_id=$4
     label=$9
@@ -84,7 +92,8 @@ EOF
         "$OFFLINE_NETWORK") || reject
     [ "$network_identity" = "true|$SOURCE_PROJECT" ] || reject
 
-    if [ "$#" -eq 10 ]; then
+    if [ "$secret_mode" = "--offline-probe-secret" ] &&
+       [ "$#" -eq 10 ]; then
         mongo_ip=$(run_docker inspect --format \
             "{{(index .NetworkSettings.Networks \"$OFFLINE_NETWORK\").IPAddress}}" \
             "$mongo_full_id") || reject
