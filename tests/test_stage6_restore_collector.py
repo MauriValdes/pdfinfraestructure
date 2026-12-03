@@ -496,7 +496,7 @@ def test_b52_runtime_configs_bind_app_and_backup_to_one_source_without_window_re
 
     offline, settings, backup = lab._b52_runtime_configuration()
 
-    assert settings.operation_timeout_seconds == 180.0
+    assert settings.operation_timeout_seconds == 240.0
     assert settings.total_timeout_seconds == 900.0
     assert offline.mongo_username == "pdf_ms3_app"
     assert offline.mongo_password == "app@local"

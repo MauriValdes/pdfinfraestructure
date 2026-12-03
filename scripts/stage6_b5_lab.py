@@ -44,6 +44,7 @@ PRIVILEGED_NSENTER_HELPER = Path(
     "/usr/local/libexec/pdfinfra-b52-nsenter"
 )
 B52_OFFLINE_OPERATION_TIMEOUT_SECONDS = 180.0
+B52_OFFLINE_CONTROLLER_TIMEOUT_SECONDS = 240.0
 
 
 def _run(
@@ -615,7 +616,7 @@ def _b52_runtime_configuration():
     backup_runtime = importlib.import_module("src.maintenance.backup_runtime")
     backup_dump = importlib.import_module("src.maintenance.backup_dump")
     offline_settings = offline_module.OfflineSettings(
-        operation_timeout_seconds=B52_OFFLINE_OPERATION_TIMEOUT_SECONDS,
+        operation_timeout_seconds=B52_OFFLINE_CONTROLLER_TIMEOUT_SECONDS,
         total_timeout_seconds=maintenance.offline_total_timeout_seconds,
     )
     lock_path = SHARED_STATE / "offline.lock"
