@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -377,6 +378,154 @@ def test_restore_initial_topology_reuses_resources_and_verifies_connectivity(
     assert len(runner.commands) == 7
     assert all(mutating for _argv, _timeout, mutating in runner.commands)
     assert [service for service, _operation in probes] == [
+        target.controller_service,
+        *target.writer_services,
+    ]
+
+
+def _interrupted_recovery_fixture(tmp_path):
+    target = replace(
+        make_target(tmp_path),
+        mongo_auxiliary_volume_mounts=("/data/configdb",),
+    )
+    before = make_offline_snapshot(target, stop_writers=True)
+    mongo = before.containers[target.mongo_service]
+    mongo["State"]["Health"] = {"Status": "healthy"}
+    mongo["Mounts"].append(
+        {
+            "Type": "volume",
+            "Name": "configdb-volume",
+            "Destination": "/data/configdb",
+            "RW": True,
+        }
+    )
+    expected = {
+        "mongo_container_id": mongo["Id"],
+        "writer_container_ids": {
+            service: before.containers[service]["Id"]
+            for service in target.writer_services
+        },
+        "network_ids": {
+            name: before.networks[name]["Id"]
+            for name in (
+                target.writer_network,
+                target.controller_network,
+                target.offline_network,
+                target.external_network,
+            )
+        },
+        "mongo_data_volume": f"{target.project}_{target.mongo_volume}",
+        "mongo_configdb_volume": "configdb-volume",
+        "writer_restart_policies": {
+            service: "unless-stopped" for service in target.writer_services
+        },
+    }
+    return target, before, expected
+
+
+def test_interrupted_topology_inspection_is_read_only_and_identity_pinned(
+    tmp_path, monkeypatch
+):
+    target, before, expected = _interrupted_recovery_fixture(tmp_path)
+    runner = FakeRunner()
+    adapter = MongoNetworkIsolationAdapter(target, runner=runner)
+
+    async def snapshot_now():
+        return before
+
+    probes = []
+
+    async def connected(service, operation, label, **kwargs):
+        probes.append((service, operation, kwargs))
+        return {"ok": True, "kind": "connected"}
+
+    monkeypatch.setattr(adapter, "_snapshot", snapshot_now)
+    monkeypatch.setattr(adapter, "_require_probe", connected)
+
+    evidence = asyncio.run(adapter.inspect_interrupted_topology(expected=expected))
+
+    assert evidence.operation == "inspect_interrupted_topology"
+    assert evidence.verified is True and evidence.simulated is False
+    assert evidence.details["mongo_networks"] == ["offline"]
+    assert evidence.details["mongo_health"] == "healthy"
+    assert evidence.details["offline_ping"] == "connected"
+    assert probes == [
+        (target.offline_service, "ping", {"expected": "connected"})
+    ]
+    assert runner.commands == []
+    assert adapter._stage is None
+
+    bad_expected = {**expected, "mongo_container_id": "another-container"}
+    probes.clear()
+    with pytest.raises(IsolationError, match="MongoDB container identity changed"):
+        asyncio.run(adapter.inspect_interrupted_topology(expected=bad_expected))
+    assert probes == []
+    assert runner.commands == []
+
+
+def test_interrupted_topology_restore_requires_recovery_gate_and_verifies_all_routes(
+    tmp_path, monkeypatch
+):
+    target, before, expected = _interrupted_recovery_fixture(tmp_path)
+    runner = FakeRunner()
+    adapter = MongoNetworkIsolationAdapter(target, runner=runner)
+    after = make_snapshot(target)
+    after.containers[target.mongo_service]["State"]["Health"] = {"Status": "healthy"}
+    after.containers[target.mongo_service]["Mounts"].append(
+        {
+            "Type": "volume",
+            "Name": "configdb-volume",
+            "Destination": "/data/configdb",
+            "RW": True,
+        }
+    )
+    for service in target.writer_services:
+        after.containers[service]["HostConfig"]["RestartPolicy"]["Name"] = (
+            "unless-stopped"
+        )
+    snapshots = iter((before, before, after))
+
+    async def next_snapshot():
+        return next(snapshots)
+
+    probes = []
+
+    async def connected(service, operation, label, **kwargs):
+        probes.append((service, operation))
+        return {"ok": True, "kind": "connected"}
+
+    monkeypatch.setattr(adapter, "_snapshot", next_snapshot)
+    monkeypatch.setattr(adapter, "_require_probe", connected)
+    with pytest.raises(IsolationError, match="interrupted-run recovery confirmation"):
+        asyncio.run(
+            adapter.restore_interrupted_topology(
+                operator_confirmation="",
+                expected=expected,
+            )
+        )
+    assert runner.commands == []
+
+    evidence = asyncio.run(
+        adapter.restore_interrupted_topology(
+            operator_confirmation=adapter.INTERRUPTED_RECOVERY_CONFIRMATION,
+            expected=expected,
+        )
+    )
+
+    assert evidence.operation == "restore_interrupted_topology"
+    assert evidence.verified is True and evidence.simulated is False
+    assert evidence.details["initial_topology_verified"] is True
+    assert evidence.details["same_resources"] is True
+    assert evidence.details["same_volume"] is True
+    assert evidence.details["mongo_networks"] == ["control", "writers"]
+    assert evidence.details["pings"] == {
+        target.controller_service: "connected",
+        **{service: "connected" for service in target.writer_services},
+    }
+    assert len(runner.commands) == 7
+    assert all(mutating for _argv, _timeout, mutating in runner.commands)
+    assert [service for service, _operation in probes] == [
+        target.offline_service,
         target.controller_service,
         *target.writer_services,
     ]

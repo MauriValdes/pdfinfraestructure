@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 import scripts.stage6_restore_collector as collector_module
+from scripts.stage6_b5_lab import _load_interrupted_a2_recovery_evidence
 from scripts.stage6_restore_collector import (
     DockerRestorePreflightObserver,
     DockerRestoreValidationObserver,
@@ -1428,3 +1429,61 @@ def test_live_collection_within_limit_keeps_the_start_timestamp(monkeypatch):
 def test_live_collection_accepts_the_exact_30_second_boundary(monkeypatch):
     observation, start = _collect_with_fake_duration(monkeypatch, step=3)
     assert observation.observed_at == start
+
+
+def test_interrupted_a2_evidence_loader_binds_checkpoint_and_resource_fingerprints(
+    tmp_path,
+):
+    evidence = {
+        "read_only": True,
+        "simulated": False,
+        "journal": {
+            "run_id": "dc36296d-7c3d-45ad-82cd-2960d1353cff",
+            "records": [
+                {
+                    "sequence": 36,
+                    "hash": "2d0ba67bbc633999f89c1fed52e6a0c88c18151b5cf94582040bb387d61ea480",
+                    "event": "operation_started",
+                    "operation": "recover_mongo",
+                    "phase": "mongo_recovered",
+                }
+            ],
+        },
+        "lock": {"state": "active", "pid": 693233},
+        "resources": {
+            "mongo": {
+                "id": "mongo-id",
+                "mounts": {
+                    "/data/db": "mongo-data",
+                    "/data/configdb": "configdb-volume",
+                },
+            },
+            "writer": {"id": "writer-id"},
+            "restart_probe": {"id": "restart-probe-id"},
+            "networks": {
+                "writers": "writers-network",
+                "control": "control-network",
+                "offline": "offline-network",
+                "external": "external-network",
+            },
+        },
+    }
+    path = tmp_path / "recovery-evidence.json"
+    path.write_text(json.dumps(evidence), encoding="utf-8")
+
+    checkpoint, expected = _load_interrupted_a2_recovery_evidence(path)
+
+    assert checkpoint == {
+        "run_id": "dc36296d-7c3d-45ad-82cd-2960d1353cff",
+        "sequence": 36,
+        "hash": "2d0ba67bbc633999f89c1fed52e6a0c88c18151b5cf94582040bb387d61ea480",
+        "owner_pid": 693233,
+    }
+    assert expected["mongo_container_id"] == "mongo-id"
+    assert expected["mongo_data_volume"] == "mongo-data"
+    assert expected["evidence_sha256"]
+
+    evidence["journal"]["records"][0]["hash"] = "f" * 64
+    path.write_text(json.dumps(evidence), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="reviewed interrupted A2"):
+        _load_interrupted_a2_recovery_evidence(path)

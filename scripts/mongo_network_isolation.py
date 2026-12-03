@@ -424,6 +424,10 @@ class MongoNetworkIsolationAdapter:
         self._mongo_mount_identity: tuple | None = None
         self._window_identity: tuple | None = None
 
+    INTERRUPTED_RECOVERY_CONFIRMATION = (
+        "I_APPROVE_B52_A2_INTERRUPTED_RUN_RECOVERY"
+    )
+
     def _compose(self, *args: str) -> list[str]:
         command = [
             "docker",
@@ -1053,6 +1057,56 @@ class MongoNetworkIsolationAdapter:
             "mongo_ip_after_restart": self._mongo_ips[self.target.offline_network],
         })
 
+    async def inspect_interrupted_topology(self, *, expected: dict) -> Evidence:
+        """Read-only gate for a stale A2 run before explicit topology recovery."""
+        self._ensure_unblocked()
+        if self._stage is not None:
+            raise IsolationError("interrupted topology inspection requires a fresh adapter")
+        snapshot = await self._snapshot()
+        self._validate_snapshot(snapshot, "offline")
+        self._validate_interrupted_resource_identity(snapshot, expected)
+        mongo = snapshot.containers[self.target.mongo_service]
+        health = mongo.get("State", {}).get("Health", {}).get("Status")
+        if health != "healthy":
+            raise IsolationError("MongoDB must be healthy before interrupted recovery")
+        ping = await self._require_probe(
+            self.target.offline_service,
+            "ping",
+            f"interrupted-recovery-offline-{secrets.token_hex(8)}",
+            expected="connected",
+        )
+        self._mongo_ips = dict(snapshot.mongo_ips)
+        self._resource_ids = {
+            service: container["Id"]
+            for service, container in snapshot.containers.items()
+        }
+        self._network_ids = {
+            name: network["Id"] for name, network in snapshot.networks.items()
+        }
+        self._volume_identity = self._volume_fingerprint(snapshot.volume)
+        self._mongo_mount_identity = self._mongo_mount_fingerprint(snapshot)
+        return Evidence(
+            "inspect_interrupted_topology",
+            True,
+            False,
+            self._interrupted_topology_details(snapshot, ping, health),
+        )
+
+    async def restore_interrupted_topology(
+        self,
+        *,
+        operator_confirmation: str,
+        expected: dict,
+    ) -> Evidence:
+        """Restore only an explicitly reviewed, exact offline-only A2 state."""
+        if operator_confirmation != self.INTERRUPTED_RECOVERY_CONFIRMATION:
+            raise IsolationError("explicit interrupted-run recovery confirmation required")
+        self._ensure_unblocked()
+        if self._stage is not None:
+            raise IsolationError("interrupted recovery requires a fresh adapter")
+        await self.inspect_interrupted_topology(expected=expected)
+        return await self._restore_initial_topology(expected=expected)
+
     async def validate_window(
         self, *, operation: str, candidate_id: str | None = None
     ) -> Evidence:
@@ -1110,9 +1164,16 @@ class MongoNetworkIsolationAdapter:
         self._ensure_unblocked()
         if self._stage is not None:
             raise IsolationError("topology restoration requires a fresh adapter")
+        return await self._restore_initial_topology(expected=None)
 
+    async def _restore_initial_topology(self, *, expected: dict | None) -> Evidence:
+        self._ensure_unblocked()
+        if self._stage is not None:
+            raise IsolationError("topology restoration requires a fresh adapter")
         before = await self._snapshot()
         self._validate_snapshot(before, "offline")
+        if expected is not None:
+            self._validate_interrupted_resource_identity(before, expected)
         for service in self.target.writer_services:
             writer = before.containers[service]
             if (
@@ -1206,6 +1267,7 @@ class MongoNetworkIsolationAdapter:
             }
             if any(policy != "unless-stopped" for policy in restart_policies.values()):
                 raise IsolationError("writer restart policies were not restored")
+            pings = {}
             for service in (self.target.controller_service, *self.target.writer_services):
                 await self._require_probe(
                     service,
@@ -1213,6 +1275,7 @@ class MongoNetworkIsolationAdapter:
                     f"topology-restored-{secrets.token_hex(8)}",
                     expected="connected",
                 )
+                pings[service] = "connected"
         except BaseException:
             # A partial explicit restoration is not rolled back automatically.
             self._blocked = True
@@ -1225,7 +1288,11 @@ class MongoNetworkIsolationAdapter:
         self._mongo_mount_identity = mount_identity
         self._stage = "initial"
         return Evidence(
-            "restore_initial_topology",
+            (
+                "restore_interrupted_topology"
+                if expected is not None
+                else "restore_initial_topology"
+            ),
             True,
             False,
             {
@@ -1234,8 +1301,105 @@ class MongoNetworkIsolationAdapter:
                 "same_volume": True,
                 "writer_restart_policies_restored": True,
                 "writer_connectivity_verified": True,
+                **(
+                    self._interrupted_topology_details(after, pings, "healthy")
+                    if expected is not None
+                    else {}
+                ),
             },
         )
+
+    def _validate_interrupted_resource_identity(
+        self, snapshot: _Snapshot, expected: dict
+    ) -> None:
+        mongo = snapshot.containers[self.target.mongo_service]
+        if mongo.get("Id") != expected.get("mongo_container_id"):
+            raise IsolationError("interrupted recovery MongoDB container identity changed")
+        expected_writers = expected.get("writer_container_ids")
+        if not isinstance(expected_writers, dict) or any(
+            snapshot.containers[service].get("Id") != expected_writers.get(service)
+            for service in self.target.writer_services
+        ):
+            raise IsolationError("interrupted recovery writer container identity changed")
+        expected_networks = expected.get("network_ids")
+        if not isinstance(expected_networks, dict) or any(
+            snapshot.networks[name].get("Id") != expected_networks.get(name)
+            for name in (
+                self.target.writer_network,
+                self.target.controller_network,
+                self.target.offline_network,
+                self.target.external_network,
+            )
+        ):
+            raise IsolationError("interrupted recovery network identity changed")
+        mounts = {
+            item.get("Destination"): item.get("Name")
+            for item in snapshot.containers[self.target.mongo_service].get("Mounts", [])
+            if isinstance(item, dict)
+        }
+        if mounts.get("/data/db") != expected.get("mongo_data_volume"):
+            raise IsolationError("interrupted recovery MongoDB data volume changed")
+        if mounts.get("/data/configdb") != expected.get("mongo_configdb_volume"):
+            raise IsolationError("interrupted recovery MongoDB config volume changed")
+
+    def _interrupted_topology_details(
+        self, snapshot: _Snapshot, probe, health: str
+    ) -> dict:
+        mongo = snapshot.containers[self.target.mongo_service]
+        details = {
+            "mongo_container_id": mongo["Id"],
+            "mongo_state": mongo.get("State", {}).get("Status"),
+            "mongo_health": health,
+            "mongo_restart_policy": (
+                mongo.get("HostConfig", {}).get("RestartPolicy", {}).get("Name")
+            ),
+            "mongo_networks": sorted(
+                name.removeprefix(f"{self.target.project}_")
+                for name in (mongo.get("NetworkSettings", {}).get("Networks") or {})
+            ),
+            "network_ids": {
+                name: snapshot.networks[name]["Id"]
+                for name in (
+                    self.target.writer_network,
+                    self.target.controller_network,
+                    self.target.offline_network,
+                    self.target.external_network,
+                )
+            },
+            "mongo_mounts": {
+                item.get("Destination"): item.get("Name")
+                for item in mongo.get("Mounts", [])
+                if isinstance(item, dict)
+                and item.get("Destination") in {"/data/db", "/data/configdb"}
+            },
+            "writer_container_ids": {
+                service: snapshot.containers[service]["Id"]
+                for service in self.target.writer_services
+            },
+            "writer_states": {
+                service: snapshot.containers[service].get("State", {}).get("Status")
+                for service in self.target.writer_services
+            },
+            "writer_restart_policies": {
+                service: snapshot.containers[service]
+                .get("HostConfig", {})
+                .get("RestartPolicy", {})
+                .get("Name")
+                for service in self.target.writer_services
+            },
+            "offline_ping": (
+                "connected"
+                if isinstance(probe, dict)
+                and probe.get("ok") is True
+                and probe.get("kind") == "connected"
+                else "not_connected"
+            ),
+        }
+        if isinstance(probe, dict) and probe and all(
+            value == "connected" for value in probe.values()
+        ):
+            details["pings"] = dict(probe)
+        return details
 
     def _mongo_endpoint(self, snapshot: _Snapshot) -> dict[str, object]:
         """Return public endpoint metadata bound to the verified offline snapshot."""

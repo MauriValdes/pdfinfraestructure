@@ -796,6 +796,183 @@ async def restore_source_topology_after_a2(
     }
 
 
+def _load_interrupted_a2_recovery_evidence(path: Path) -> tuple[dict, dict]:
+    """Bind recovery to the saved, sanitized observation of the interrupted run."""
+    import hashlib
+
+    raw = path.read_bytes()
+    try:
+        document = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("interrupted A2 recovery evidence is invalid") from error
+    journal = document.get("journal")
+    records = journal.get("records") if isinstance(journal, dict) else None
+    latest = records[-1] if isinstance(records, list) and records else None
+    resources = document.get("resources")
+    networks = resources.get("networks") if isinstance(resources, dict) else None
+    mongo = resources.get("mongo") if isinstance(resources, dict) else None
+    writer = resources.get("writer") if isinstance(resources, dict) else None
+    restart_probe = (
+        resources.get("restart_probe") if isinstance(resources, dict) else None
+    )
+    lock = document.get("lock")
+    if (
+        document.get("read_only") is not True
+        or document.get("simulated") is not False
+        or not isinstance(journal, dict)
+        or journal.get("run_id") != "dc36296d-7c3d-45ad-82cd-2960d1353cff"
+        or not isinstance(latest, dict)
+        or latest.get("sequence") != 36
+        or latest.get("event") != "operation_started"
+        or latest.get("operation") != "recover_mongo"
+        or latest.get("phase") != "mongo_recovered"
+        or latest.get("hash")
+        != "2d0ba67bbc633999f89c1fed52e6a0c88c18151b5cf94582040bb387d61ea480"
+        or not isinstance(lock, dict)
+        or lock.get("state") != "active"
+        or lock.get("pid") != 693233
+        or not isinstance(mongo, dict)
+        or not isinstance(writer, dict)
+        or not isinstance(restart_probe, dict)
+        or not isinstance(networks, dict)
+    ):
+        raise RuntimeError("saved evidence does not identify the reviewed interrupted A2")
+    mounts = mongo.get("mounts")
+    if (
+        not isinstance(mounts, dict)
+        or not isinstance(mounts.get("/data/db"), str)
+        or not isinstance(mounts.get("/data/configdb"), str)
+        or not all(
+            isinstance(networks.get(name), str)
+            for name in ("writers", "control", "offline", "external")
+        )
+    ):
+        raise RuntimeError("saved recovery evidence omits resource fingerprints")
+    expected = {
+        "mongo_container_id": mongo.get("id"),
+        "writer_container_ids": {
+            "writer": writer.get("id"),
+            "restart_probe": restart_probe.get("id"),
+        },
+        "network_ids": {
+            name: networks[name]
+            for name in ("writers", "control", "offline", "external")
+        },
+        "mongo_data_volume": mounts["/data/db"],
+        "mongo_configdb_volume": mounts["/data/configdb"],
+        "writer_restart_policies": {
+            "writer": "unless-stopped",
+            "restart_probe": "unless-stopped",
+        },
+        "evidence_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    if (
+        not isinstance(expected["mongo_container_id"], str)
+        or not isinstance(expected["writer_container_ids"]["writer"], str)
+        or not isinstance(expected["writer_container_ids"]["restart_probe"], str)
+    ):
+        raise RuntimeError("saved recovery evidence omits exact container identities")
+    checkpoint = {
+        "run_id": journal["run_id"],
+        "sequence": latest["sequence"],
+        "hash": latest["hash"],
+        "owner_pid": lock["pid"],
+    }
+    return checkpoint, expected
+
+
+async def recover_interrupted_b52_a2(
+    *,
+    evidence_path: Path,
+    operator_confirmation: str,
+) -> dict:
+    """Explicitly restore infrastructure and resolve this stale A2 lock.
+
+    This function is operational and must only be invoked after a human has
+    authorized the exact recovery command. It never executes A2 or touches
+    MongoDB documents/volumes.
+    """
+    import importlib
+    import sys
+
+    from scripts.b52_recovery import B52InterruptedA2Recovery
+    from scripts.mongo_network_isolation import DockerCommandRunner
+    from scripts.offline_admin import run_offline_administration
+
+    _bind_dedicated_docker_host()
+    evidence_path = Path(evidence_path).resolve()
+    checkpoint, expected = _load_interrupted_a2_recovery_evidence(evidence_path)
+    source = str(MS3_SOURCE.resolve())
+    if source not in sys.path:
+        sys.path.insert(0, source)
+    maintenance = importlib.import_module(
+        "src.maintenance.offline_maintenance"
+    )
+    runner = DockerCommandRunner(
+        env={**os.environ, "DOCKER_HOST": DOCKER_HOST}
+    )
+    config = _source_isolation_config()
+
+    async def inspect():
+        async def runtime(adapter):
+            evidence = await adapter.inspect_interrupted_topology(
+                expected=expected
+            )
+            return {
+                "verified": evidence.verified,
+                "simulated": evidence.simulated,
+                **evidence.details,
+            }
+
+        return await run_offline_administration(
+            config,
+            runner=runner,
+            runtime=runtime,
+        )
+
+    async def restore(_before):
+        async def runtime(adapter):
+            evidence = await adapter.restore_interrupted_topology(
+                operator_confirmation=(
+                    adapter.INTERRUPTED_RECOVERY_CONFIRMATION
+                ),
+                expected=expected,
+            )
+            return {
+                "verified": evidence.verified,
+                "simulated": evidence.simulated,
+                **evidence.details,
+            }
+
+        return await run_offline_administration(
+            config,
+            runner=runner,
+            runtime=runtime,
+        )
+
+    coordinator = B52InterruptedA2Recovery(
+        SHARED_STATE / "offline.lock",
+        SHARED_STATE / "offline.journal.jsonl",
+        read_journal=maintenance.read_journal,
+        read_lock_state=maintenance._read_lock_state,
+        journal_factory=maintenance.DurableJournal,
+        recover_explicitly=maintenance.FileOperatorLock.recover_explicitly,
+        phase_mongo_recovered=maintenance.Phase.MONGO_RECOVERED,
+        phase_aborted=maintenance.Phase.ABORTED,
+        phase_reconcile=maintenance.Phase.RECONCILE,
+        lock_recovery_confirmation=(
+            maintenance.FileOperatorLock.RECOVERY_CONFIRMATION
+        ),
+    )
+    return await coordinator.execute(
+        checkpoint=checkpoint,
+        expected=expected,
+        operator_confirmation=operator_confirmation,
+        inspect=inspect,
+        restore=restore,
+    )
+
+
 @dataclass
 class B52Operations:
     """Independent A2/A3 invocations plus the composed A4 restore workflow."""
@@ -1138,9 +1315,13 @@ def main() -> None:
             "collect",
             "integrate",
             "b52-ready",
+            "recover-interrupted-a2",
         ),
     )
-    action = parser.parse_args().action
+    parser.add_argument("--recovery-evidence", type=Path)
+    parser.add_argument("--operator-confirmation")
+    args = parser.parse_args()
+    action = args.action
     state = None
     if action == "prepare":
         state = prepare()
@@ -1222,6 +1403,21 @@ def main() -> None:
                 sort_keys=True,
             )
         )
+    elif action == "recover-interrupted-a2":
+        if args.recovery_evidence is None or not args.operator_confirmation:
+            parser.error(
+                "recover-interrupted-a2 requires --recovery-evidence and "
+                "--operator-confirmation"
+            )
+        import asyncio
+
+        result = asyncio.run(
+            recover_interrupted_b52_a2(
+                evidence_path=args.recovery_evidence,
+                operator_confirmation=args.operator_confirmation,
+            )
+        )
+        print(json.dumps(result, sort_keys=True))
     elif action in {"provision", "integrate"}:
         state = provision()
     else:
