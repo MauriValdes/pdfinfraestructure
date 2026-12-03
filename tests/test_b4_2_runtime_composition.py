@@ -338,6 +338,29 @@ def test_restore_preflight_requires_current_observed_complete_allowlisted_eviden
         credential_valid=True,
         restore_role_minimal=True,
         mongo_version="8.0.38",
+        mongorestore_version="100.20.1",
+        source_project="source-project",
+        target_project="target-project",
+        restore_context_container_id="c" * 64,
+        target_network_names=("restore-isolated",),
+        source_network_names=("source-app",),
+        target_volume_names=("target-project_mongo_data",),
+        source_volume_names=("source-project_mongo_data",),
+        target_volume_name="target-project_mongo_data",
+        target_volume_driver="local",
+        target_volume_scope="local",
+        restart_policies_disabled=True,
+        host_ports_unpublished=True,
+        no_writer_containers=True,
+        inspector_identity_observed=True,
+        inspector_role_minimal=True,
+        inspector_census_authenticated=True,
+        inspector_census_operation_count=0,
+        inspector_credentials_absent_from_writers=True,
+        all_identities_provisioned=True,
+        restore_list_collections_allowed=True,
+        restore_read_denied=True,
+        validation_write_denied=True,
     )
 
     class Observer:
@@ -357,6 +380,12 @@ def test_restore_preflight_requires_current_observed_complete_allowlisted_eviden
     assert evidence.simulated is False
     assert evidence.details["destination_empty"] is True
     assert evidence.details["source_reachable"] is False
+    assert evidence.details["inspector_role_minimal"] is True
+    assert evidence.details["mongorestore_version"] == "100.20.1"
+    assert evidence.details["target_network_ids"] == ("restore-isolated",)
+    assert evidence.details["source_volume_names"] == (
+        "source-project_mongo_data",
+    )
 
 
 @pytest.mark.parametrize(
@@ -378,13 +407,24 @@ def test_restore_preflight_requires_current_observed_complete_allowlisted_eviden
         {"validation_credential_valid": False},
         {"validation_role_minimal": False},
         {"validation_read_access": False},
+        {"inspector_role_minimal": False},
+        {"inspector_census_authenticated": False},
+        {"inspector_credentials_absent_from_writers": False},
+        {"all_identities_provisioned": False},
+        {"restore_read_denied": False},
+        {"validation_write_denied": False},
+        {"restart_policies_disabled": False},
+        {"host_ports_unpublished": False},
         {"validation_authenticated_user": "restore_user"},
         {"source_probe_outcome": "authentication_failed"},
         {"source_network_ids": ("restore-isolated",)},
+        {"source_network_names": ("restore-isolated",)},
+        {"source_volume_names": ("target-project_mongo_data",)},
         {"instance_id": "other-target"},
         {"authenticated_user": "wrong-user"},
         {"observed_at": datetime.now(timezone.utc) - timedelta(seconds=31)},
         {"mongo_version": ""},
+        {"mongorestore_version": "100.20.0"},
     ],
 )
 def test_restore_preflight_never_upgrades_bad_or_stale_observation(change):
@@ -432,6 +472,29 @@ def test_restore_preflight_never_upgrades_bad_or_stale_observation(change):
         credential_valid=True,
         restore_role_minimal=True,
         mongo_version="8.0.38",
+        mongorestore_version="100.20.1",
+        source_project="source-project",
+        target_project="target-project",
+        restore_context_container_id="c" * 64,
+        target_network_names=("restore-isolated",),
+        source_network_names=("source-app",),
+        target_volume_names=("target-project_mongo_data",),
+        source_volume_names=("source-project_mongo_data",),
+        target_volume_name="target-project_mongo_data",
+        target_volume_driver="local",
+        target_volume_scope="local",
+        restart_policies_disabled=True,
+        host_ports_unpublished=True,
+        no_writer_containers=True,
+        inspector_identity_observed=True,
+        inspector_role_minimal=True,
+        inspector_census_authenticated=True,
+        inspector_census_operation_count=0,
+        inspector_credentials_absent_from_writers=True,
+        all_identities_provisioned=True,
+        restore_list_collections_allowed=True,
+        restore_read_denied=True,
+        validation_write_denied=True,
     )
     observation = replace(observation, **change)
 

@@ -1,0 +1,69 @@
+services:
+  mongo:
+    image: mongo:8.0
+    restart: "no"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${STAGE6_BOOTSTRAP_USERNAME:?laboratory username required}
+      MONGO_INITDB_ROOT_PASSWORD: ${STAGE6_BOOTSTRAP_PASSWORD:?laboratory password required}
+      MONGO_INITDB_DATABASE: admin
+      PROVISION_MONGO_ROLE_MATRIX_JSON: ${PROVISION_MONGO_ROLE_MATRIX_JSON:?role matrix required}
+      PROVISION_MONGO_CONFIG_JSON: ${PROVISION_MONGO_CONFIG_JSON:?provisioning config required}
+      PROVISION_MONGO_PASSWORDS_JSON: ${PROVISION_MONGO_PASSWORDS_JSON:?laboratory credentials required}
+    volumes:
+      - mongo_data:/data/db
+      - mongo_config:/data/configdb
+      - ./init-provisioned-roles.js:/docker-entrypoint-initdb.d/10-b5-provision.js:ro
+      - ../../scripts/provision_mongo_users.js:/fixture/provision_mongo_users.js:ro
+    healthcheck:
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - "const admin = db.getSiblingDB('admin'); if (!admin.auth(process.env.MONGO_INITDB_ROOT_USERNAME, process.env.MONGO_INITDB_ROOT_PASSWORD)) quit(1); quit(admin.runCommand({ping: 1}).ok ? 0 : 1)"
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 3s
+    labels:
+      com.pdfinfra.stage6-b5: "true"
+
+  restore_context:
+    profiles: ["restore"]
+    build:
+      context: .
+      dockerfile: Dockerfile.context
+    restart: "no"
+    command: ["sleep", "infinity"]
+    environment:
+      STAGE6_RESTORE_URI: ${STAGE6_RESTORE_URI:?restore credential required}
+      STAGE6_VALIDATION_URI: ${STAGE6_VALIDATION_URI:?validation credential required}
+      STAGE6_INSPECTOR_URI: ${STAGE6_INSPECTOR_URI:?inspector credential required}
+      PROVISION_MONGO_CONFIG_JSON: ${PROVISION_MONGO_CONFIG_JSON:?provisioning config required}
+      PYTHONPATH: /opt/pdfcrudservice
+      MS3_SOURCE_REVISION: ${STAGE6_MS3_SOURCE_REVISION:?MS3 source revision required}
+    volumes:
+      - type: bind
+        source: ${STAGE6_MS3_SOURCE_PATH:?MS3 source snapshot required}
+        target: /opt/pdfcrudservice
+        read_only: true
+      - type: bind
+        source: ${STAGE6_BACKUP_PATH:?backup input directory required}
+        target: /b5/backups
+        read_only: true
+      - type: bind
+        source: ${STAGE6_SHARED_STATE_PATH:?shared restore state directory required}
+        target: /b5/state
+    depends_on:
+      mongo:
+        condition: service_healthy
+    labels:
+      com.pdfinfra.stage6-b5: "true"
+
+volumes:
+  mongo_data:
+  mongo_config:
+
+networks:
+  default:
+    internal: true

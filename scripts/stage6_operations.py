@@ -67,6 +67,29 @@ class RestorePreflightObservation:
     credential_valid: bool
     restore_role_minimal: bool
     mongo_version: str
+    mongorestore_version: str
+    source_project: str
+    target_project: str
+    restore_context_container_id: str
+    target_network_names: tuple[str, ...]
+    source_network_names: tuple[str, ...]
+    target_volume_names: tuple[str, ...]
+    source_volume_names: tuple[str, ...]
+    target_volume_name: str
+    target_volume_driver: str
+    target_volume_scope: str
+    restart_policies_disabled: bool
+    host_ports_unpublished: bool
+    no_writer_containers: bool
+    inspector_identity_observed: bool
+    inspector_role_minimal: bool
+    inspector_census_authenticated: bool
+    inspector_census_operation_count: int
+    inspector_credentials_absent_from_writers: bool
+    all_identities_provisioned: bool
+    restore_list_collections_allowed: bool
+    restore_read_denied: bool
+    validation_write_denied: bool
 
 
 class EffectiveRestorePreflightProvider:
@@ -146,6 +169,17 @@ class EffectiveRestorePreflightProvider:
             "maintenance_active": False,
             "credential_valid": True,
             "restore_role_minimal": True,
+            "restart_policies_disabled": True,
+            "host_ports_unpublished": True,
+            "no_writer_containers": True,
+            "inspector_identity_observed": True,
+            "inspector_role_minimal": True,
+            "inspector_census_authenticated": True,
+            "inspector_credentials_absent_from_writers": True,
+            "all_identities_provisioned": True,
+            "restore_list_collections_allowed": True,
+            "restore_read_denied": True,
+            "validation_write_denied": True,
         }
         if any(getattr(observation, key) is not value for key, value in required.items()):
             raise RuntimeError("live restore preflight security gate failed")
@@ -169,8 +203,42 @@ class EffectiveRestorePreflightProvider:
         if (
             not isinstance(observation.mongo_version, str)
             or not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", observation.mongo_version)
+            or observation.mongorestore_version != "100.20.1"
         ):
-            raise RuntimeError("live restore preflight has no MongoDB version")
+            raise RuntimeError("live restore preflight tool/database versions are incompatible")
+        if (
+            observation.source_project == observation.target_project
+            or not isinstance(observation.source_project, str)
+            or not observation.source_project
+            or not isinstance(observation.target_project, str)
+            or not observation.target_project
+            or not isinstance(observation.restore_context_container_id, str)
+            or not observation.restore_context_container_id
+            or not isinstance(observation.target_network_names, tuple)
+            or not observation.target_network_names
+            or not isinstance(observation.source_network_names, tuple)
+            or not observation.source_network_names
+            or set(observation.target_network_names).intersection(
+                observation.source_network_names
+            )
+            or not isinstance(observation.target_volume_names, tuple)
+            or not observation.target_volume_names
+            or not isinstance(observation.source_volume_names, tuple)
+            or not observation.source_volume_names
+            or set(observation.target_volume_names).intersection(
+                observation.source_volume_names
+            )
+            or not isinstance(observation.target_volume_name, str)
+            or not observation.target_volume_name
+            or not isinstance(observation.target_volume_driver, str)
+            or not observation.target_volume_driver
+            or not isinstance(observation.target_volume_scope, str)
+            or not observation.target_volume_scope
+            or isinstance(observation.inspector_census_operation_count, bool)
+            or not isinstance(observation.inspector_census_operation_count, int)
+            or observation.inspector_census_operation_count < 0
+        ):
+            raise RuntimeError("live restore infrastructure inventory is incomplete")
 
         runtime = importlib.import_module("src.maintenance.restore_runtime")
         return runtime.RestorePreflightEvidence(
@@ -184,6 +252,35 @@ class EffectiveRestorePreflightProvider:
                     observation.validation_authenticated_user
                 ),
                 "mongo_version": observation.mongo_version,
+                "mongorestore_version": observation.mongorestore_version,
+                "source_project": observation.source_project,
+                "target_project": observation.target_project,
+                "restore_context_container_id": (
+                    observation.restore_context_container_id
+                ),
+                "target_network_ids": observation.target_network_ids,
+                "source_network_ids": observation.source_network_ids,
+                "target_network_names": observation.target_network_names,
+                "source_network_names": observation.source_network_names,
+                "target_volume_names": observation.target_volume_names,
+                "source_volume_names": observation.source_volume_names,
+                "target_volume_name": observation.target_volume_name,
+                "target_volume_driver": observation.target_volume_driver,
+                "target_volume_scope": observation.target_volume_scope,
+                "restart_policies_disabled": True,
+                "host_ports_unpublished": True,
+                "no_writer_containers": True,
+                "inspector_identity_observed": True,
+                "inspector_role_minimal": True,
+                "inspector_census_authenticated": True,
+                "inspector_census_operation_count": (
+                    observation.inspector_census_operation_count
+                ),
+                "inspector_credentials_absent_from_writers": True,
+                "all_identities_provisioned": True,
+                "restore_list_collections_allowed": True,
+                "restore_read_denied": True,
+                "validation_write_denied": True,
             },
         )
 
@@ -276,6 +373,26 @@ class EffectiveRestoreValidationPreflight:
             "effective_gridfs_db": gridfs_db,
             "effective_client": db.client,
         }
+
+
+def build_b5_restore_preflight_provider(
+    *,
+    identity,
+    docker="/snap/bin/docker",
+    runner=None,
+):
+    """Compose A4's fail-closed provider with the live B5 Docker/Mongo collector."""
+    from scripts.stage6_restore_collector import DockerRestorePreflightObserver
+
+    observer = DockerRestorePreflightObserver(
+        identity=identity,
+        docker=docker,
+        runner=runner,
+    )
+    return EffectiveRestorePreflightProvider(
+        observer=observer,
+        allowlist={identity.target_instance_id},
+    )
 
 
 def build_offline_backup_runtime(
