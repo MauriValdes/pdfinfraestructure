@@ -14,18 +14,23 @@ import tempfile
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote, parse_qs, urlsplit
+from dataclasses import dataclass
 
 
 ROOT = Path(__file__).resolve().parents[1]
-COMPOSE = ROOT / "tests" / "mongo_restore_b5" / "compose.yml"
+SOURCE_COMPOSE = ROOT / "tests" / "mongo_isolation" / "compose.yml"
+TARGET_COMPOSE = ROOT / "tests" / "mongo_restore_b5" / "compose.yml"
+COMPOSE = TARGET_COMPOSE
 ROLE_MATRIX = ROOT / "tests" / "mongo_privileges" / "roles.json"
-SOURCE_PROJECT = "b5-1-restore-source-20261202"
-TARGET_PROJECT = "b5-1-restore-target-20261202"
-INSTANCE_SOURCE = "b5-1-source-mongo-20261202"
-INSTANCE_TARGET = "b5-1-restore-mongo-20261202"
-DOCKER = "/snap/bin/docker"
-STATE = Path.home() / ".local" / "share" / "pdfinfraestructure" / "b5-1"
+SOURCE_PROJECT = "b52-execution-source-20261203"
+TARGET_PROJECT = "b52-execution-target-20261203"
+INSTANCE_SOURCE = "b52-execution-source-mongo-20261203"
+INSTANCE_TARGET = "b52-execution-restore-mongo-20261203"
+DOCKER = shutil.which("docker") or "/usr/bin/docker"
+DOCKER_HOST = "unix:///run/docker-stage6/docker.sock"
+DOCKER_SOCKET = Path(DOCKER_HOST.removeprefix("unix://"))
+STATE = Path.home() / ".local" / "share" / "pdfinfraestructure" / "b5-2-execution"
 MS3_COMMIT = "8fa37e1649d07cb830938c8eaed396ea1df645a4"
 MS3_CHECKOUT = ROOT.parent / "pdfcrudservice"
 MS3_SOURCE = STATE / f"ms3-{MS3_COMMIT[:7]}"
@@ -35,11 +40,17 @@ SHARED_STATE = STATE / "shared-state"
 CONTEXT_ENV = STATE / "context.env"
 TOOLS = STATE / "tools"
 PRIVILEGED_NSENTER = TOOLS / "nsenter-authorized"
+PRIVILEGED_NSENTER_HELPER = Path(
+    "/usr/local/libexec/pdfinfra-b52-nsenter"
+)
+B52_OFFLINE_OPERATION_TIMEOUT_SECONDS = 180.0
 
 
 def _run(
     argv: list[str], *, timeout: int = 180, env: dict[str, str] | None = None
 ) -> str:
+    command_env = os.environ.copy() if env is None else dict(env)
+    command_env["DOCKER_HOST"] = DOCKER_HOST
     try:
         result = subprocess.run(
             argv,
@@ -47,7 +58,7 @@ def _run(
             text=True,
             timeout=timeout,
             check=False,
-            env=env,
+            env=command_env,
         )
     except (OSError, subprocess.SubprocessError) as error:
         raise RuntimeError(f"B5 command failed ({type(error).__name__})") from error
@@ -57,6 +68,13 @@ def _run(
             "diagnostics withheld to avoid disclosing lab configuration"
         )
     return result.stdout.strip()
+
+
+def _bind_dedicated_docker_host() -> None:
+    configured = os.environ.get("DOCKER_HOST")
+    if configured not in (None, DOCKER_HOST):
+        raise RuntimeError("B5.2 refuses a Docker endpoint other than its dedicated WSL daemon")
+    os.environ["DOCKER_HOST"] = DOCKER_HOST
 
 
 def _project_has_resources(project: str) -> bool:
@@ -81,10 +99,16 @@ def _prepare_ms3_source() -> None:
             or not (MS3_SOURCE / "src" / "maintenance" / "restore_runtime.py").is_file()
             or not (MS3_SOURCE / "pyproject.toml").is_file()
             or not (MS3_SOURCE / "uv.lock").is_file()
-            or not (
-                MS3_SOURCE / "src" / "maintenance" / "restore_validation_context.py"
-            ).is_file()
-        ):
+                or not (
+                    MS3_SOURCE / "src" / "maintenance" / "restore_validation_context.py"
+                ).is_file()
+                or not (
+                    MS3_SOURCE / "src" / "maintenance" / "offline_runtime.py"
+                ).is_file()
+                or not (
+                    MS3_SOURCE / "src" / "maintenance" / "backup_runtime.py"
+                ).is_file()
+            ):
             raise RuntimeError("existing MS3 source snapshot is not verifiable")
         return
 
@@ -124,6 +148,12 @@ def _prepare_ms3_source() -> None:
             or not (snapshot / "uv.lock").is_file()
             or not (
                 snapshot / "src" / "maintenance" / "restore_validation_context.py"
+            ).is_file()
+            or not (
+                snapshot / "src" / "maintenance" / "offline_runtime.py"
+            ).is_file()
+            or not (
+                snapshot / "src" / "maintenance" / "backup_runtime.py"
             ).is_file()
         ):
             raise RuntimeError("pinned MS3 export is incomplete")
@@ -192,7 +222,11 @@ def prepare_runtime() -> Path:
     sudo = shutil.which("sudo")
     if not nsenter or not setpriv or not sudo:
         raise RuntimeError("B5.2 requires nsenter, setpriv and sudo in WSL")
-    socket = Path("/var/run/docker.sock")
+    if not PRIVILEGED_NSENTER_HELPER.is_file():
+        raise RuntimeError(
+            "the restricted B5.2 nsenter helper is not installed for this operator"
+        )
+    socket = DOCKER_SOCKET
     try:
         socket_info = socket.stat()
     except OSError as error:
@@ -244,7 +278,12 @@ def prepare_runtime() -> Path:
                 "from src.maintenance.restore_context import RestoreContext; "
                 "from src.maintenance.backup_restore import DockerExecMongoRestoreRunner; "
                 "from src.maintenance.restore_runtime import RestoreContextValidationFactory; "
-                "from src.maintenance import restore_validation_context"
+                "from src.maintenance import restore_validation_context; "
+                "from src.maintenance.offline_runtime import OfflineRuntimeConfig, "
+                "build_offline_reconciliation_runtime; "
+                "from src.maintenance.offline_maintenance import OfflineSettings; "
+                "from src.maintenance.backup_runtime import BackupRuntimeConfig; "
+                "from src.maintenance.backup_dump import DumpRequest"
             ),
         ],
         capture_output=True,
@@ -260,7 +299,7 @@ def prepare_runtime() -> Path:
         raise RuntimeError("locked MS3 restore runtime imports failed")
     TOOLS.mkdir(mode=0o700, parents=True, exist_ok=True)
     PRIVILEGED_NSENTER.write_text(
-        f"#!/bin/sh\nexec {sudo} {nsenter} \"$@\"\n",
+        f"#!/bin/sh\nexec {sudo} -n {PRIVILEGED_NSENTER_HELPER} \"$@\"\n",
         encoding="utf-8",
     )
     PRIVILEGED_NSENTER.chmod(0o700)
@@ -306,8 +345,7 @@ def _env_values(*, source: bool) -> dict[str, str]:
     matrix, identity = _identity_config(source=source)
     passwords = identity["passwords"]
     bootstrap = secrets.token_hex(32)
-    database = identity["restore_database"]
-    uri = lambda user: (
+    uri = lambda user, database: (
         f"mongodb://{user}:{quote(passwords[user], safe='')}@mongo:27017/"
         f"{database}?authSource={database}&directConnection=true"
     )
@@ -341,8 +379,18 @@ def _env_values(*, source: bool) -> dict[str, str]:
         "PROVISION_MONGO_PASSWORDS_JSON": json.dumps(
             passwords, separators=(",", ":"), ensure_ascii=True
         ),
-        "STAGE6_RESTORE_URI": uri("pdf_mongo_restore"),
-        "STAGE6_VALIDATION_URI": uri("pdf_mongo_restore_validation"),
+        "STAGE6_OFFLINE_URI": uri(
+            "pdf_ms3_app", identity["application_database"]
+        ),
+        "STAGE6_BACKUP_URI": uri(
+            "pdf_mongo_backup", identity["application_database"]
+        ),
+        "STAGE6_RESTORE_URI": uri(
+            "pdf_mongo_restore", identity["restore_database"]
+        ),
+        "STAGE6_VALIDATION_URI": uri(
+            "pdf_mongo_restore_validation", identity["restore_database"]
+        ),
         "STAGE6_INSPECTOR_URI": inspector_uri,
     }
 
@@ -359,6 +407,7 @@ def _write_env(path: Path, values: dict[str, str]) -> None:
 
 
 def prepare() -> Path:
+    _bind_dedicated_docker_host()
     if os.name != "posix" or not Path(DOCKER).is_file():
         raise RuntimeError("run this B5 provisioning utility inside WSL")
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -390,7 +439,8 @@ def prepare() -> Path:
             "target_project": TARGET_PROJECT,
             "source_instance_id": INSTANCE_SOURCE,
             "target_instance_id": INSTANCE_TARGET,
-            "compose_file": str(COMPOSE),
+            "source_compose_file": str(SOURCE_COMPOSE),
+            "target_compose_file": str(TARGET_COMPOSE),
             "docker_cli": DOCKER,
             "secrets_stored": True,
             "secrets_in_manifest": False,
@@ -423,6 +473,7 @@ def _compose(
     *args: str,
     timeout: int = 180,
     extra_env_files: tuple[Path, ...] = (),
+    compose_file: Path = TARGET_COMPOSE,
 ) -> str:
     environment_args = [
         token
@@ -435,11 +486,11 @@ def _compose(
             "compose",
             *environment_args,
             "--project-directory",
-            str(COMPOSE.parent),
+            str(compose_file.parent),
             "-p",
             project,
             "-f",
-            str(COMPOSE),
+            str(compose_file),
             *args,
         ],
         timeout=timeout,
@@ -451,11 +502,21 @@ def provision() -> Path:
     _compose(
         SOURCE_PROJECT,
         state / "source.env",
+        "--profile",
+        "controller",
+        "--profile",
+        "offline",
         "up",
         "-d",
         "--wait",
         "mongo",
+        "writer",
+        "restart_probe",
+        "external",
+        "controller",
+        "offline",
         extra_env_files=(CONTEXT_ENV,),
+        compose_file=SOURCE_COMPOSE,
     )
     _compose(
         TARGET_PROJECT,
@@ -469,6 +530,7 @@ def provision() -> Path:
         "restore_context",
         timeout=600,
         extra_env_files=(CONTEXT_ENV,),
+        compose_file=TARGET_COMPOSE,
     )
     return state
 
@@ -480,6 +542,307 @@ def _read_env(path: Path) -> dict[str, str]:
         if "=" in line
         for key, value in [line.split("=", 1)]
     }
+
+
+def _source_isolation_config() -> dict:
+    return {
+        "project": SOURCE_PROJECT,
+        "project_directory": SOURCE_COMPOSE.parent,
+        "compose_file": SOURCE_COMPOSE,
+        "mongo_service": "mongo",
+        "mongo_volume": "mongo_data",
+        "writer_network": "writers",
+        "controller_network": "control",
+        "offline_network": "offline",
+        "external_network": "external",
+        "writer_services": ("writer", "restart_probe"),
+        "writer_network_allowlist": {
+            "writer": ("writers",),
+            "restart_probe": ("writers",),
+        },
+        "external_services": ("external",),
+        "controller_service": "controller",
+        "offline_service": "offline",
+        "probe_command": ("python", "/lab/probe.py"),
+        "persistent_probe_services": ("writer", "restart_probe"),
+        "mongo_auxiliary_volume_mounts": ("/data/configdb",),
+        "compose_profiles": ("controller", "offline"),
+        "operation_timeout_seconds": B52_OFFLINE_OPERATION_TIMEOUT_SECONDS,
+    }
+
+
+def _b52_runtime_configuration():
+    """Build independent A2/A3 configs from this execution's private source env."""
+    import importlib
+    import sys
+
+    source = str(MS3_SOURCE.resolve())
+    if source not in sys.path:
+        sys.path.insert(0, source)
+    env = _read_env(STATE / "source.env")
+    application_uri = urlsplit(env["STAGE6_OFFLINE_URI"])
+    backup_uri = urlsplit(env["STAGE6_BACKUP_URI"])
+    application_database = application_uri.path.lstrip("/")
+    backup_database = backup_uri.path.lstrip("/")
+    application_auth_source = parse_qs(application_uri.query).get(
+        "authSource", [application_database]
+    )[0]
+    backup_auth_source = parse_qs(backup_uri.query).get(
+        "authSource", [backup_database]
+    )[0]
+    if (
+        application_uri.scheme != "mongodb"
+        or backup_uri.scheme != "mongodb"
+        or application_uri.hostname != "mongo"
+        or backup_uri.hostname != "mongo"
+        or application_uri.port != 27017
+        or backup_uri.port != 27017
+        or application_uri.username != "pdf_ms3_app"
+        or backup_uri.username != "pdf_mongo_backup"
+        or not application_uri.password
+        or not backup_uri.password
+        or application_database != backup_database
+        or application_auth_source != application_database
+        or backup_auth_source != backup_database
+    ):
+        raise RuntimeError("B5 source application/backup identities are incompatible")
+
+    maintenance = importlib.import_module(
+        "src.maintenance.maintenance_config"
+    ).MaintenanceSettings()
+    offline_module = importlib.import_module("src.maintenance.offline_maintenance")
+    runtime_module = importlib.import_module("src.maintenance.offline_runtime")
+    backup_runtime = importlib.import_module("src.maintenance.backup_runtime")
+    backup_dump = importlib.import_module("src.maintenance.backup_dump")
+    offline_settings = offline_module.OfflineSettings(
+        operation_timeout_seconds=B52_OFFLINE_OPERATION_TIMEOUT_SECONDS,
+        total_timeout_seconds=maintenance.offline_total_timeout_seconds,
+    )
+    lock_path = SHARED_STATE / "offline.lock"
+    journal_path = SHARED_STATE / "offline.journal.jsonl"
+    offline_config = runtime_module.OfflineRuntimeConfig(
+        database_name=application_database,
+        collection_name="processed_pdfs",
+        lock_path=lock_path,
+        journal_path=journal_path,
+        mongo_identity=f"{application_uri.username}@{application_database}",
+        mongo_username=application_uri.username,
+        mongo_password=unquote(application_uri.password),
+        auth_source=application_auth_source,
+        batch_size=100,
+        max_upload_bytes=5 * 1024 * 1024,
+    )
+    backup_config = backup_runtime.BackupRuntimeConfig(
+        enabled=True,
+        destination_directory=STATE / "backups",
+        temporary_directory=STATE / "private-tmp",
+        lock_path=lock_path,
+        journal_path=journal_path,
+        mongo_data_directory=STATE / "source-mongo-data",
+        request=backup_dump.DumpRequest(
+            uri=env["STAGE6_BACKUP_URI"],
+            database=backup_database,
+            collections=("processed_pdfs", "fs.files", "fs.chunks"),
+        ),
+        mongo_version="8.0.38",
+    )
+    return offline_config, offline_settings, backup_config
+
+
+def _validate_a2_topology_restore_gate(
+    result,
+    *,
+    journal_path: Path,
+    lock_path: Path,
+    read_journal,
+    read_lock_state,
+) -> tuple[str, str]:
+    if not callable(getattr(result, "to_dict", None)):
+        raise RuntimeError("A2 result is missing its typed public report")
+    public_result = result.to_dict()
+    inventory = public_result.get("inventory")
+    report_id = inventory.get("report_id") if isinstance(inventory, dict) else None
+    items = inventory.get("items") if isinstance(inventory, dict) else None
+    actions = public_result.get("actions")
+    decisions = public_result.get("decisions")
+    if (
+        not isinstance(report_id, str)
+        or not report_id
+        or not isinstance(items, list)
+        or not isinstance(actions, list)
+        or not isinstance(decisions, list)
+    ):
+        raise RuntimeError("A2 result is incomplete; refusing topology restoration")
+    if any(
+        not isinstance(item, dict)
+        or "ambiguous" in str(item.get("classification", "")).lower()
+        for item in items
+    ) or any(
+        not isinstance(action, dict)
+        or "ambiguous" in str(action.get("outcome", "")).lower()
+        for action in actions
+    ) or any(
+        not isinstance(decision, dict)
+        or "ambiguous" in str(decision.get("outcome", "")).lower()
+        for decision in decisions
+    ):
+        raise RuntimeError("A2 contains ambiguous results; refusing topology restoration")
+
+    records = read_journal(journal_path)
+    if not records:
+        raise RuntimeError("A2 journal is empty; refusing topology restoration")
+    run_id = records[-1].get("run_id")
+    run_records = [record for record in records if record.get("run_id") == run_id]
+    if (
+        not run_id
+        or not run_records
+        or run_records[-1].get("event") != "offline_window_closed"
+        or any(record.get("event") == "run_aborted" for record in run_records)
+        or not any(
+            record.get("event") == "offline_window_opened"
+            for record in run_records
+        )
+        or not any(
+            record.get("event") == "offline_inventory_completed"
+            and record.get("report_id") == report_id
+            for record in run_records
+        )
+        or any(
+            record.get("event") in {"offline_window_revoked", "recovery_required"}
+            for record in run_records
+        )
+        or any(
+            record.get("event") in {
+                "candidate_action_result",
+                "candidate_operation_result",
+            }
+            and "ambiguous" in str(record.get("outcome", "")).lower()
+            for record in run_records
+        )
+        or any(
+            not isinstance(action, dict)
+            or not isinstance(action.get("candidate_id"), str)
+            or not isinstance(action.get("action"), str)
+            or not any(
+                record.get("event") == "candidate_approval_granted"
+                and record.get("report_id") == report_id
+                and record.get("candidate_id") == action["candidate_id"]
+                and record.get("action") == action["action"]
+                for record in run_records
+            )
+            for action in actions
+        )
+    ):
+        raise RuntimeError(
+            "A2 journal does not prove a clean closed window; refusing topology restoration"
+        )
+    lock_state = read_lock_state(lock_path.read_bytes())
+    if not isinstance(lock_state, dict) or lock_state.get("state") != "released":
+        raise RuntimeError(
+            "A2 operator lock is not released; refusing topology restoration"
+        )
+    return report_id, run_id
+
+
+async def restore_source_topology_after_a2(
+    result,
+    *,
+    runner,
+) -> dict:
+    """Re-enable the source only after a cleanly completed, closed A2 cycle."""
+    import importlib
+    from scripts.offline_admin import run_offline_administration
+
+    maintenance = importlib.import_module(
+        "src.maintenance.offline_maintenance"
+    )
+    report_id, run_id = _validate_a2_topology_restore_gate(
+        result,
+        journal_path=SHARED_STATE / "offline.journal.jsonl",
+        lock_path=SHARED_STATE / "offline.lock",
+        read_journal=maintenance.read_journal,
+        read_lock_state=maintenance._read_lock_state,
+    )
+
+    confirmation = (
+        "I_VERIFIED_A2_COMPLETED_WITH_CLOSED_WINDOW_AND_CLEAN_JOURNAL"
+    )
+
+    async def restore(adapter):
+        return await adapter.restore_initial_topology(
+            operator_confirmation=confirmation
+        )
+
+    evidence = await run_offline_administration(
+        _source_isolation_config(),
+        runner=runner,
+        runtime=restore,
+    )
+    if (
+        evidence.operation != "restore_initial_topology"
+        or evidence.verified is not True
+        or evidence.simulated is not False
+        or evidence.details.get("initial_topology_verified") is not True
+        or evidence.details.get("same_volume") is not True
+    ):
+        raise RuntimeError("source topology restoration evidence is incomplete")
+    return {
+        "a2_report_id": report_id,
+        "run_id": run_id,
+        "operation": evidence.operation,
+        "verified": evidence.verified,
+        "details": evidence.details,
+    }
+
+
+@dataclass
+class B52Operations:
+    """Independent A2/A3 invocations plus the composed A4 restore workflow."""
+
+    source_config: dict
+    offline_runtime_config: object
+    controller_settings: object
+    backup_config: object
+    runner: object
+    restore: object
+    target: object
+
+    async def reconcile(
+        self,
+        *,
+        present,
+        approve,
+        max_inventory_items=1000,
+        association_lease_seconds=120,
+        client_factory=None,
+    ):
+        from scripts.offline_admin import run_offline_reconciliation_administration
+
+        return await run_offline_reconciliation_administration(
+            self.source_config,
+            offline_runtime_config=self.offline_runtime_config,
+            controller_settings=self.controller_settings,
+            present=present,
+            approve=approve,
+            max_inventory_items=max_inventory_items,
+            association_lease_seconds=association_lease_seconds,
+            runner=self.runner,
+            client_factory=client_factory,
+        )
+
+    async def backup_once(self, *, adapter=None, dump_runner=None, archive_verifier=None):
+        from scripts.stage6_operations import run_offline_backup_once
+
+        return await run_offline_backup_once(
+            self.source_config,
+            offline_runtime_config=self.offline_runtime_config,
+            controller_settings=self.controller_settings,
+            backup_config=self.backup_config,
+            runner=self.runner,
+            adapter=adapter,
+            dump_runner=dump_runner,
+            archive_verifier=archive_verifier,
+        )
 
 
 def _write_evidence(state: Path) -> Path:
@@ -527,14 +890,27 @@ def _write_evidence(state: Path) -> Path:
 
 
 def build_b52_operations(*, operator_uid=None, operator_gid=None):
-    """Build MS3's real restore workflow against the already-running B5 target."""
+    """Compose A2/A3 source operations and A4 restore against this B5.2 lab.
+
+    This only inspects Compose/Docker metadata and constructs runtime objects.
+    Reconciliation, backup, restore, validation, and approval remain explicit
+    methods on the returned object and are not started by this factory.
+    """
+    from scripts.mongo_network_isolation import DockerCommandRunner
     from scripts.stage6_operations import build_b5_restore_operations
     from scripts.stage6_restore_collector import RestoreLabIdentity
 
+    _bind_dedicated_docker_host()
     if not (MS3_RUNTIME / "bin" / "python").is_file():
         raise RuntimeError("run prepare-runtime before composing the B5.2 workflow")
     if not PRIVILEGED_NSENTER.is_file():
         raise RuntimeError("run prepare-runtime to create the authorized nsenter wrapper")
+    offline_config, controller_settings, backup_config = (
+        _b52_runtime_configuration()
+    )
+    runner = DockerCommandRunner(
+        env={**os.environ, "DOCKER_HOST": DOCKER_HOST}
+    )
     env_file = STATE / "target.env"
     context_env = CONTEXT_ENV
     mongo_ids = _compose(
@@ -546,6 +922,7 @@ def build_b52_operations(*, operator_uid=None, operator_gid=None):
         "-q",
         "mongo",
         extra_env_files=(context_env,),
+        compose_file=TARGET_COMPOSE,
     ).splitlines()
     context_ids = _compose(
         TARGET_PROJECT,
@@ -556,6 +933,7 @@ def build_b52_operations(*, operator_uid=None, operator_gid=None):
         "-q",
         "restore_context",
         extra_env_files=(context_env,),
+        compose_file=TARGET_COMPOSE,
     ).splitlines()
     if (
         len(mongo_ids) != 1
@@ -575,13 +953,13 @@ def build_b52_operations(*, operator_uid=None, operator_gid=None):
     )
     env = _read_env(env_file)
     shared_state = SHARED_STATE
-    return build_b5_restore_operations(
+    restore = build_b5_restore_operations(
         identity=identity,
         ms3_source=MS3_SOURCE,
         ms3_revision=MS3_COMMIT,
         context_container_id=context_ids[0],
         mongo_container_id=mongo_ids[0],
-        network_name=f"{TARGET_PROJECT}_default",
+        network_name=f"{TARGET_PROJECT}_restore_internal",
         restore_uri=env["STAGE6_RESTORE_URI"],
         validation_uri=env["STAGE6_VALIDATION_URI"],
         backup_root=BACKUP_INPUT,
@@ -594,6 +972,17 @@ def build_b52_operations(*, operator_uid=None, operator_gid=None):
         operator_gid=operator_gid,
         nsenter=str(PRIVILEGED_NSENTER),
         setpriv=shutil.which("setpriv") or "/usr/bin/setpriv",
+        docker_socket=str(DOCKER_SOCKET),
+        docker=DOCKER,
+    )
+    return B52Operations(
+        source_config=_source_isolation_config(),
+        offline_runtime_config=offline_config,
+        controller_settings=controller_settings,
+        backup_config=backup_config,
+        runner=runner,
+        restore=restore,
+        target=build_b52_target(),
     )
 
 
@@ -614,6 +1003,42 @@ def build_b52_target():
         isolated=True,
         source_instance_id=INSTANCE_SOURCE,
     )
+
+
+def _verify_b52_source_services_running() -> tuple[str, ...]:
+    """Read-only readiness check for the full source Compose topology."""
+    services = (
+        "mongo",
+        "writer",
+        "restart_probe",
+        "external",
+        "controller",
+        "offline",
+    )
+    identifiers = []
+    for service in services:
+        output = _compose(
+            SOURCE_PROJECT,
+            STATE / "source.env",
+            "--profile",
+            "controller",
+            "--profile",
+            "offline",
+            "ps",
+            "-q",
+            service,
+            extra_env_files=(CONTEXT_ENV,),
+            compose_file=SOURCE_COMPOSE,
+        )
+        found = [line.strip() for line in output.splitlines() if line.strip()]
+        if len(found) != 1 or not re.fullmatch(r"[0-9a-fA-F]{12,64}", found[0]):
+            raise RuntimeError(
+                f"B5.2 source service {service!r} is not uniquely running"
+            )
+        identifiers.append(found[0])
+    if len(set(identifiers)) != len(services):
+        raise RuntimeError("B5.2 source services do not have distinct containers")
+    return services
 
 
 def _write_negative_evidence(state: Path) -> Path:
@@ -701,6 +1126,7 @@ def _write_negative_evidence(state: Path) -> Path:
 
 
 def main() -> None:
+    _bind_dedicated_docker_host()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
@@ -714,6 +1140,7 @@ def main() -> None:
         ),
     )
     action = parser.parse_args().action
+    state = None
     if action == "prepare":
         state = prepare()
     elif action == "prepare-runtime":
@@ -721,16 +1148,74 @@ def main() -> None:
         print(prepare_runtime())
         state = None
     elif action == "b52-ready":
-        state = None
-        build_b52_operations()
+        operations = build_b52_operations()
+        source_services = _verify_b52_source_services_running()
+        source_app = operations.offline_runtime_config
+        backup_uri = urlsplit(operations.backup_config.request.uri)
+        restore_uri = urlsplit(operations.target.uri)
+        validation_uri = urlsplit(
+            operations.restore.validator_factory.read_only_uri
+        )
         print(
             json.dumps(
                 {
                     "composed": True,
                     "ms3_revision": MS3_COMMIT,
                     "restore_tools_image": "mongo:8.0.38",
+                    "source_project": SOURCE_PROJECT,
+                    "target_project": TARGET_PROJECT,
+                    "source_instance_id": INSTANCE_SOURCE,
+                    "target_instance_id": INSTANCE_TARGET,
+                    "source_services_running": list(source_services),
+                    "target_services_running": ["mongo", "restore_context"],
+                    "source_networks": [
+                        "writers",
+                        "control",
+                        "offline",
+                        "external",
+                    ],
+                    "target_network": f"{TARGET_PROJECT}_restore_internal",
+                    "source_identity": {
+                        "username": source_app.mongo_username,
+                        "host": "mongo",
+                        "database": source_app.database_name,
+                        "auth_source": source_app.auth_source,
+                    },
+                    "backup_identity": {
+                        "username": backup_uri.username,
+                        "host": backup_uri.hostname,
+                        "database": backup_uri.path.lstrip("/"),
+                        "auth_source": parse_qs(backup_uri.query).get(
+                            "authSource", [""]
+                        )[0],
+                    },
+                    "restore_identity": {
+                        "username": restore_uri.username,
+                        "host": restore_uri.hostname,
+                        "database": restore_uri.path.lstrip("/"),
+                    },
+                    "validation_identity": {
+                        "username": validation_uri.username,
+                        "host": validation_uri.hostname,
+                        "database": validation_uri.path.lstrip("/"),
+                    },
+                    "state_directory": str(STATE),
+                    "backup_directory": str(BACKUP_INPUT),
+                    "shared_state_directory": str(SHARED_STATE),
+                    "reconciliation_entrypoint": (
+                        "B52Operations.reconcile -> "
+                        "run_offline_reconciliation_administration"
+                    ),
+                    "backup_entrypoint": (
+                        "B52Operations.backup_once -> run_offline_backup_once"
+                    ),
                     "restore_entrypoint": "BackupRestoreWorkflow.restore_backup",
                     "validation_entrypoint": "BackupRestoreWorkflow.validate",
+                    "a2_a3_windows_independent": (
+                        not hasattr(operations, "window")
+                    ),
+                    "operation_started": False,
+                    "resource_mutations": False,
                     "processing_enabled": False,
                 },
                 sort_keys=True,

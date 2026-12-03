@@ -404,8 +404,10 @@ class MongoNetworkIsolationAdapter:
     """Inspect and apply a single-project MongoDB network quarantine.
 
     Start with ``preflight``. Network transitions are one-way: errors never
-    reconnect MongoDB to a writer/controller network. A fresh adapter and a
-    complete preflight are required after an ambiguous command.
+    reconnect MongoDB to a writer/controller network. A separate, explicit
+    successful-cycle operation may restore the initial topology; it requires
+    an operator gate and a fresh adapter. A complete preflight is required
+    after an ambiguous command.
     """
 
     def __init__(
@@ -419,6 +421,7 @@ class MongoNetworkIsolationAdapter:
         self._resource_ids: dict[str, str] = {}
         self._network_ids: dict[str, str] = {}
         self._volume_identity: tuple | None = None
+        self._mongo_mount_identity: tuple | None = None
         self._window_identity: tuple | None = None
 
     def _compose(self, *args: str) -> list[str]:
@@ -727,6 +730,7 @@ class MongoNetworkIsolationAdapter:
             name: network["Id"] for name, network in snapshot.networks.items()
         }
         self._volume_identity = self._volume_fingerprint(snapshot.volume)
+        self._mongo_mount_identity = self._mongo_mount_fingerprint(snapshot)
         required = {self.target.writer_network, self.target.controller_network}
         if not required.issubset(self._mongo_ips):
             raise IsolationError("could not capture MongoDB's initial network IP addresses")
@@ -1090,6 +1094,149 @@ class MongoNetworkIsolationAdapter:
             }
         )
 
+    async def restore_initial_topology(
+        self, *, operator_confirmation: str
+    ) -> Evidence:
+        """Restore the initial topology only after an external journal gate.
+
+        This is intentionally not an error-recovery path. The caller must
+        independently verify that the prior offline window closed cleanly,
+        that its durable journal is unambiguous, and that its operator lock is
+        released before supplying the confirmation.
+        """
+        confirmation = "I_VERIFIED_A2_COMPLETED_WITH_CLOSED_WINDOW_AND_CLEAN_JOURNAL"
+        if operator_confirmation != confirmation:
+            raise IsolationError("explicit successful-cycle confirmation required")
+        self._ensure_unblocked()
+        if self._stage is not None:
+            raise IsolationError("topology restoration requires a fresh adapter")
+
+        before = await self._snapshot()
+        self._validate_snapshot(before, "offline")
+        for service in self.target.writer_services:
+            writer = before.containers[service]
+            if (
+                writer.get("State", {}).get("Status") != "exited"
+                or writer.get("HostConfig", {}).get("RestartPolicy", {}).get("Name")
+                != "no"
+            ):
+                raise IsolationError(
+                    "topology restoration requires every writer stopped with restart disabled"
+                )
+        mongo_id = before.containers[self.target.mongo_service]["Id"]
+        volume_identity = self._volume_fingerprint(before.volume)
+        mount_identity = self._mongo_mount_fingerprint(before)
+        resource_ids = {
+            service: container["Id"]
+            for service, container in before.containers.items()
+        }
+        network_ids = {
+            name: network["Id"] for name, network in before.networks.items()
+        }
+
+        # Add the allowlisted routes while writers are still stopped, then
+        # remove the offline-only route before allowing writers to start.
+        try:
+            await self._mutate(
+                (
+                    "docker",
+                    "network",
+                    "connect",
+                    "--alias",
+                    self.target.mongo_service,
+                    f"{self.target.project}_{self.target.writer_network}",
+                    mongo_id,
+                )
+            )
+            await self._mutate(
+                (
+                    "docker",
+                    "network",
+                    "connect",
+                    "--alias",
+                    self.target.mongo_service,
+                    f"{self.target.project}_{self.target.controller_network}",
+                    mongo_id,
+                )
+            )
+            await self._mutate(
+                (
+                    "docker",
+                    "network",
+                    "disconnect",
+                    "-f",
+                    f"{self.target.project}_{self.target.offline_network}",
+                    mongo_id,
+                )
+            )
+            for service in self.target.writer_services:
+                await self._mutate(
+                    (
+                        "docker",
+                        "update",
+                        "--restart=unless-stopped",
+                        resource_ids[service],
+                    )
+                )
+            for service in self.target.writer_services:
+                await self._mutate(("docker", "start", resource_ids[service]))
+
+            after = await self._snapshot()
+            self._validate_snapshot(after, "initial")
+            if (
+                {
+                    service: container["Id"]
+                    for service, container in after.containers.items()
+                }
+                != resource_ids
+                or {name: network["Id"] for name, network in after.networks.items()}
+                != network_ids
+                or self._volume_fingerprint(after.volume) != volume_identity
+                or self._mongo_mount_fingerprint(after) != mount_identity
+            ):
+                raise IsolationError(
+                    "resource identity changed while restoring the initial topology"
+                )
+            restart_policies = {
+                service: after.containers[service]
+                .get("HostConfig", {})
+                .get("RestartPolicy", {})
+                .get("Name")
+                for service in self.target.writer_services
+            }
+            if any(policy != "unless-stopped" for policy in restart_policies.values()):
+                raise IsolationError("writer restart policies were not restored")
+            for service in (self.target.controller_service, *self.target.writer_services):
+                await self._require_probe(
+                    service,
+                    "ping",
+                    f"topology-restored-{secrets.token_hex(8)}",
+                    expected="connected",
+                )
+        except BaseException:
+            # A partial explicit restoration is not rolled back automatically.
+            self._blocked = True
+            raise
+
+        self._mongo_ips = dict(after.mongo_ips)
+        self._resource_ids = resource_ids
+        self._network_ids = network_ids
+        self._volume_identity = volume_identity
+        self._mongo_mount_identity = mount_identity
+        self._stage = "initial"
+        return Evidence(
+            "restore_initial_topology",
+            True,
+            False,
+            {
+                "initial_topology_verified": True,
+                "same_resources": True,
+                "same_volume": True,
+                "writer_restart_policies_restored": True,
+                "writer_connectivity_verified": True,
+            },
+        )
+
     def _mongo_endpoint(self, snapshot: _Snapshot) -> dict[str, object]:
         """Return public endpoint metadata bound to the verified offline snapshot."""
         target = self.target
@@ -1168,6 +1315,21 @@ class MongoNetworkIsolationAdapter:
             tuple(sorted(labels.items())),
         )
 
+    def _mongo_mount_fingerprint(self, snapshot: _Snapshot) -> tuple:
+        mounts = snapshot.containers[self.target.mongo_service].get("Mounts") or []
+        return tuple(
+            sorted(
+                (
+                    mount.get("Type"),
+                    mount.get("Name"),
+                    mount.get("Destination"),
+                    mount.get("RW"),
+                )
+                for mount in mounts
+                if isinstance(mount, dict)
+            )
+        )
+
     def _window_fingerprint(self, snapshot: _Snapshot) -> tuple:
         if (
             not self._resource_ids
@@ -1187,6 +1349,8 @@ class MongoNetworkIsolationAdapter:
             raise IsolationError("network identity changed after preflight")
         if self._volume_fingerprint(snapshot.volume) != self._volume_identity:
             raise IsolationError("MongoDB volume identity changed after preflight")
+        if self._mongo_mount_fingerprint(snapshot) != self._mongo_mount_identity:
+            raise IsolationError("MongoDB mount identity changed after preflight")
         containers = tuple(
             (
                 service,

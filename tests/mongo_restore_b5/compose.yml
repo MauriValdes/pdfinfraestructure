@@ -29,87 +29,7 @@ services:
       com.pdfinfra.stage6-b5: "true"
 
     networks:
-      - writers
-      - control
-
-  writer:
-    build:
-      context: ../mongo_isolation
-      dockerfile: Dockerfile.backup
-    restart: unless-stopped
-    environment:
-      MONGO_URI: ${STAGE6_OFFLINE_URI:?B5 application identity required}
-      PYTHONUNBUFFERED: "1"
-    command: ["python", "/lab/probe.py", "serve"]
-    volumes:
-      - ../mongo_isolation/probe.py:/lab/probe.py:ro
-    networks:
-      - writers
-    labels:
-      com.pdfinfra.stage6-b5: "true"
-
-  restart_probe:
-    build:
-      context: ../mongo_isolation
-      dockerfile: Dockerfile.backup
-    restart: unless-stopped
-    environment:
-      MONGO_URI: ${STAGE6_OFFLINE_URI:?B5 application identity required}
-      PYTHONUNBUFFERED: "1"
-    command: ["python", "/lab/probe.py", "serve"]
-    volumes:
-      - ../mongo_isolation/probe.py:/lab/probe.py:ro
-    networks:
-      - writers
-    labels:
-      com.pdfinfra.stage6-b5: "true"
-
-  external:
-    build:
-      context: ../mongo_isolation
-      dockerfile: Dockerfile.backup
-    restart: "no"
-    environment:
-      MONGO_URI: ${STAGE6_OFFLINE_URI:?B5 application identity required}
-    command: ["sleep", "infinity"]
-    volumes:
-      - ../mongo_isolation/probe.py:/lab/probe.py:ro
-    networks:
-      - external
-    labels:
-      com.pdfinfra.stage6-b5: "true"
-
-  controller:
-    profiles: ["controller"]
-    build:
-      context: ../mongo_isolation
-      dockerfile: Dockerfile.backup
-    restart: "no"
-    environment:
-      MONGO_URI: ${STAGE6_INSPECTOR_URI:?B5 inspector identity required}
-    command: ["sleep", "infinity"]
-    volumes:
-      - ../mongo_isolation/probe.py:/lab/probe.py:ro
-    networks:
-      - control
-    labels:
-      com.pdfinfra.stage6-b5: "true"
-
-  offline:
-    profiles: ["offline"]
-    build:
-      context: ../mongo_isolation
-      dockerfile: Dockerfile.backup
-    restart: "no"
-    environment:
-      MONGO_URI: ${STAGE6_BACKUP_URI:?B5 backup identity required}
-    command: ["sleep", "infinity"]
-    volumes:
-      - ../mongo_isolation/probe.py:/lab/probe.py:ro
-    networks:
-      - offline
-    labels:
-      com.pdfinfra.stage6-b5: "true"
+      - restore_internal
 
   restore_context:
     profiles: ["restore"]
@@ -140,6 +60,8 @@ services:
     depends_on:
       mongo:
         condition: service_healthy
+    networks:
+      - restore_internal
     labels:
       com.pdfinfra.stage6-b5: "true"
 
@@ -148,9 +70,5 @@ volumes:
   mongo_config:
 
 networks:
-  writers:
-  control:
-  offline:
-    internal: true
-  external:
+  restore_internal:
     internal: true

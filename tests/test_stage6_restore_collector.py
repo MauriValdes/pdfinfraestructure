@@ -160,7 +160,8 @@ def test_b5_factory_wires_the_live_collector_into_the_a4_gate():
         runner=lambda _argv, **_kwargs: None,
     )
     assert provider.allowlist == frozenset({"target-id"})
-    assert isinstance(provider.observer, DockerRestorePreflightObserver)
+    assert not isinstance(provider.observer, DockerRestorePreflightObserver)
+    assert callable(provider.observer.collect)
 
 
 def test_live_probe_source_keeps_credential_values_out_of_source_code():
@@ -199,21 +200,74 @@ def test_restore_context_contains_motor_and_the_database_tools_runtime_dependenc
     assert "FROM mongo:8.0.38 AS mongo-tools" in dockerfile
 
 
-def test_b5_compose_has_separate_internal_default_networks_and_no_host_ports():
+def test_b5_source_and_target_compose_keep_their_resource_topologies_separate():
     from pathlib import Path
+    import yaml
 
-    compose = (
-        Path(__file__)
-        .with_name("mongo_restore_b5")
-        .joinpath("compose.yml")
-        .read_text(encoding="utf-8")
+    lab = Path(__file__).parent
+    source = yaml.safe_load(
+        (lab / "mongo_isolation" / "compose.yml").read_text(encoding="utf-8")
     )
-    assert "ports:" not in compose
-    assert "image: mongo:8.0.38" in compose
-    assert "internal: true" in compose
-    assert 'profiles: ["restore"]' in compose
-    assert "com.pdfinfra.stage6-b5" in compose
-    context = compose.split("restore_context:", 1)[1].split("\nvolumes:", 1)[0]
+    target = yaml.safe_load(
+        (lab / "mongo_restore_b5" / "compose.yml").read_text(encoding="utf-8")
+    )
+
+    assert set(source["services"]) == {
+        "mongo", "writer", "restart_probe", "external", "controller", "offline"
+    }
+    assert set(source["networks"]) == {"writers", "control", "offline", "external"}
+    assert source["services"]["mongo"]["networks"] == ["writers", "control"]
+    assert source["services"]["writer"]["networks"] == ["writers"]
+    assert source["services"]["restart_probe"]["networks"] == ["writers"]
+    assert source["services"]["external"]["networks"] == ["external"]
+    assert source["services"]["controller"]["networks"] == ["control"]
+    assert source["services"]["offline"]["networks"] == ["offline"]
+    assert source["networks"]["offline"]["internal"] is True
+    assert source["networks"]["external"]["internal"] is True
+    assert source["services"]["writer"]["command"] == [
+        "python", "/lab/probe.py", "serve"
+    ]
+    assert source["services"]["restart_probe"]["command"] == [
+        "python", "/lab/probe.py", "serve"
+    ]
+    assert "STAGE6_OFFLINE_URI" in source["services"]["writer"]["environment"]["MONGO_URI"]
+    assert "STAGE6_BACKUP_URI" in source["services"]["offline"]["environment"]["MONGO_URI"]
+    from scripts.mongo_network_isolation import build_isolation_target
+    import scripts.stage6_b5_lab as lab_module
+
+    isolation_config = lab_module._source_isolation_config()
+    assert isolation_config["operation_timeout_seconds"] == 180.0
+    inventory = {
+        "project": isolation_config["project"],
+        "project_directory": isolation_config["project_directory"],
+        "compose_file": isolation_config["compose_file"],
+        "services": tuple(source["services"]),
+        "networks": tuple(source["networks"]),
+        "volumes": tuple(source["volumes"]),
+    }
+    isolation_target = build_isolation_target(
+        isolation_config, compose_inventory=inventory
+    )
+    assert isolation_target.persistent_probe_services == ("writer", "restart_probe")
+    assert isolation_target.mongo_auxiliary_volume_mounts == ("/data/configdb",)
+
+    assert set(target["services"]) == {"mongo", "restore_context"}
+    assert set(target["networks"]) == {"restore_internal"}
+    assert target["networks"]["restore_internal"]["internal"] is True
+    assert target["services"]["mongo"]["networks"] == ["restore_internal"]
+    assert target["services"]["restore_context"]["networks"] == ["restore_internal"]
+    assert "ports" not in target["services"]["mongo"]
+    assert 'profiles: ["restore"]' in (
+        lab / "mongo_restore_b5" / "compose.yml"
+    ).read_text(encoding="utf-8")
+    assert "com.pdfinfra.stage6-b5" in (
+        lab / "mongo_restore_b5" / "compose.yml"
+    ).read_text(encoding="utf-8")
+    context = (
+        lab / "mongo_restore_b5" / "compose.yml"
+    ).read_text(encoding="utf-8").split("restore_context:", 1)[1].split(
+        "\nvolumes:", 1
+    )[0]
     assert "target: /opt/pdfcrudservice" in context
     assert "target: /b5/backups" in context
     assert "read_only: true" in context
@@ -234,8 +288,370 @@ def test_b5_provision_supplies_context_interpolation_env_for_both_projects(
         lambda *args, **kwargs: calls.append((args, kwargs)),
     )
     lab.provision()
+    assert calls[0][1]["compose_file"] == lab.SOURCE_COMPOSE
+    assert calls[1][1]["compose_file"] == lab.TARGET_COMPOSE
     assert calls[0][1]["extra_env_files"] == (lab.CONTEXT_ENV,)
     assert calls[1][1]["extra_env_files"] == (lab.CONTEXT_ENV,)
+
+
+def test_b52_local_environments_use_distinct_least_privilege_identities(monkeypatch):
+    import scripts.stage6_b5_lab as lab
+    from urllib.parse import urlsplit
+
+    source = lab._env_values(source=True)
+    target = lab._env_values(source=False)
+    source_application = urlsplit(source["STAGE6_OFFLINE_URI"])
+    source_backup = urlsplit(source["STAGE6_BACKUP_URI"])
+    source_restore = urlsplit(source["STAGE6_RESTORE_URI"])
+    source_validation = urlsplit(source["STAGE6_VALIDATION_URI"])
+    source_inspector = urlsplit(source["STAGE6_INSPECTOR_URI"])
+
+    assert source_application.username == "pdf_ms3_app"
+    assert source_application.path == "/b5_source_data"
+    assert source_backup.username == "pdf_mongo_backup"
+    assert source_backup.path == source_application.path
+    assert source_backup.password != source_application.password
+    assert source_restore.username == "pdf_mongo_restore"
+    assert source_validation.username == "pdf_mongo_restore_validation"
+    assert source_restore.password != source_validation.password
+    assert source_inspector.username == "pdf_mongo_inspector"
+    assert source_inspector.path == "/admin"
+    assert source["STAGE6_OFFLINE_URI"] != target["STAGE6_OFFLINE_URI"]
+    assert source["STAGE6_BACKUP_URI"] != target["STAGE6_BACKUP_URI"]
+    assert source["STAGE6_BOOTSTRAP_PASSWORD"] != target["STAGE6_BOOTSTRAP_PASSWORD"]
+
+
+def test_b52_facade_invokes_a2_a3_independently_and_keeps_a4_target_separate(
+    monkeypatch, tmp_path
+):
+    import asyncio
+    import scripts.offline_admin as offline_admin
+    import scripts.stage6_operations as operations_module
+    from scripts.stage6_b5_lab import B52Operations
+
+    calls = []
+    offline_config = object()
+    backup_config = object()
+    controller_settings = object()
+    runner = object()
+    restore = object()
+    target = object()
+
+    async def reconcile(config, **kwargs):
+        calls.append(("a2", config, kwargs))
+        return "reconciled"
+
+    async def backup(config, **kwargs):
+        calls.append(("a3", config, kwargs))
+        return "backed-up"
+
+    monkeypatch.setattr(
+        offline_admin, "run_offline_reconciliation_administration", reconcile
+    )
+    monkeypatch.setattr(operations_module, "run_offline_backup_once", backup)
+    composed = B52Operations(
+        source_config={"project": "b52-source"},
+        offline_runtime_config=offline_config,
+        controller_settings=controller_settings,
+        backup_config=backup_config,
+        runner=runner,
+        restore=restore,
+        target=target,
+    )
+    present = object()
+    approve = object()
+
+    assert asyncio.run(
+        composed.reconcile(present=present, approve=approve)
+    ) == "reconciled"
+    assert asyncio.run(composed.backup_once()) == "backed-up"
+    assert composed.restore is restore
+    assert composed.target is target
+    assert [call[0] for call in calls] == ["a2", "a3"]
+    assert calls[0][2]["offline_runtime_config"] is offline_config
+    assert calls[1][2]["offline_runtime_config"] is offline_config
+    assert calls[1][2]["backup_config"] is backup_config
+    assert all("window" not in call[2] for call in calls)
+
+
+def test_build_b52_operations_binds_restore_to_the_isolated_target_compose(
+    monkeypatch, tmp_path
+):
+    import scripts.stage6_b5_lab as lab
+    import scripts.stage6_operations as operations_module
+
+    runtime = tmp_path / "runtime"
+    (runtime / "bin").mkdir(parents=True)
+    (runtime / "bin" / "python").write_text("", encoding="ascii")
+    privileged_nsenter = tmp_path / "nsenter-authorized"
+    privileged_nsenter.write_text("", encoding="ascii")
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "target.env").write_text(
+        "STAGE6_RESTORE_URI=mongodb://pdf_mongo_restore:local@mongo:27017/stage6_restore?authSource=stage6_restore\n"
+        "STAGE6_VALIDATION_URI=mongodb://pdf_mongo_restore_validation:local2@mongo:27017/stage6_restore?authSource=stage6_restore\n",
+        encoding="utf-8",
+    )
+    calls = []
+    restore_kwargs = {}
+    target = object()
+
+    def compose(project, _env_file, *args, **kwargs):
+        calls.append((project, args, kwargs))
+        return "a" * 64 if args[-1] == "mongo" else "c" * 64
+
+    def build_restore(**kwargs):
+        restore_kwargs.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(lab, "_bind_dedicated_docker_host", lambda: None)
+    monkeypatch.setattr(lab, "MS3_RUNTIME", runtime)
+    monkeypatch.setattr(lab, "PRIVILEGED_NSENTER", privileged_nsenter)
+    monkeypatch.setattr(lab, "STATE", state)
+    monkeypatch.setattr(lab, "CONTEXT_ENV", tmp_path / "context.env")
+    monkeypatch.setattr(lab, "_compose", compose)
+    monkeypatch.setattr(lab, "_b52_runtime_configuration", lambda: (1, 2, 3))
+    monkeypatch.setattr(lab, "build_b52_target", lambda: target)
+    monkeypatch.setattr(operations_module, "build_b5_restore_operations", build_restore)
+
+    built = lab.build_b52_operations()
+
+    assert built.target is target
+    assert built.backup_config == 3
+    assert built.restore is not None
+    assert len(calls) == 2
+    assert all(call[2]["compose_file"] == lab.TARGET_COMPOSE for call in calls)
+    assert restore_kwargs["network_name"] == f"{lab.TARGET_PROJECT}_restore_internal"
+    assert restore_kwargs["docker"] == lab.DOCKER
+    assert restore_kwargs["docker_socket"] == str(lab.DOCKER_SOCKET)
+
+
+def test_b52_runtime_configs_bind_app_and_backup_to_one_source_without_window_reuse(
+    monkeypatch, tmp_path
+):
+    import importlib
+    import scripts.stage6_b5_lab as lab
+    from types import SimpleNamespace
+
+    source = tmp_path / "ms3"
+    source.mkdir()
+    env = {
+        "STAGE6_OFFLINE_URI": (
+            "mongodb://pdf_ms3_app:app%40local@mongo:27017/b5_source_data"
+            "?authSource=b5_source_data&directConnection=true"
+        ),
+        "STAGE6_BACKUP_URI": (
+            "mongodb://pdf_mongo_backup:backup%40local@mongo:27017/b5_source_data"
+            "?authSource=b5_source_data&directConnection=true"
+        ),
+    }
+    built = {}
+
+    class OfflineRuntimeConfig:
+        def __init__(self, **kwargs):
+            vars(self).update(kwargs)
+            built["offline"] = self
+
+    class OfflineSettings:
+        def __init__(self, **kwargs):
+            vars(self).update(kwargs)
+            built["offline_settings"] = self
+
+    class BackupRuntimeConfig:
+        def __init__(self, **kwargs):
+            vars(self).update(kwargs)
+            built["backup"] = self
+
+    class DumpRequest:
+        def __init__(self, **kwargs):
+            vars(self).update(kwargs)
+
+    modules = {
+        "src.maintenance.maintenance_config": SimpleNamespace(
+            MaintenanceSettings=lambda: SimpleNamespace(
+                offline_total_timeout_seconds=900.0
+            )
+        ),
+        "src.maintenance.offline_maintenance": SimpleNamespace(
+            OfflineSettings=OfflineSettings
+        ),
+        "src.maintenance.offline_runtime": SimpleNamespace(
+            OfflineRuntimeConfig=OfflineRuntimeConfig
+        ),
+        "src.maintenance.backup_runtime": SimpleNamespace(
+            BackupRuntimeConfig=BackupRuntimeConfig
+        ),
+        "src.maintenance.backup_dump": SimpleNamespace(DumpRequest=DumpRequest),
+    }
+    original_import = importlib.import_module
+    def import_module(name, package=None):
+        if name in modules:
+            return modules[name]
+        return original_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", import_module)
+    monkeypatch.setattr(lab, "MS3_SOURCE", source)
+    monkeypatch.setattr(lab, "STATE", tmp_path / "state")
+    monkeypatch.setattr(lab, "_read_env", lambda _path: env)
+
+    offline, settings, backup = lab._b52_runtime_configuration()
+
+    assert settings.operation_timeout_seconds == 180.0
+    assert settings.total_timeout_seconds == 900.0
+    assert offline.mongo_username == "pdf_ms3_app"
+    assert offline.mongo_password == "app@local"
+    assert offline.database_name == "b5_source_data"
+    assert offline.auth_source == "b5_source_data"
+    assert backup.request.uri == env["STAGE6_BACKUP_URI"]
+    assert backup.request.database == "b5_source_data"
+    assert backup.request.collections == ("processed_pdfs", "fs.files", "fs.chunks")
+    assert offline.lock_path == backup.lock_path
+    assert offline.journal_path == backup.journal_path
+    assert not hasattr(offline, "window")
+    assert not hasattr(backup, "window")
+
+
+def test_prepare_runtime_uses_the_restricted_stage6_nsenter_helper(
+    monkeypatch, tmp_path
+):
+    import grp
+    import stat
+    import subprocess
+    import scripts.stage6_b5_lab as lab
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    tools = tmp_path / "tools"
+    helper = tmp_path / "stage6-nsenter"
+    helper.write_text("#!/bin/sh\nexit 64\n", encoding="ascii")
+    wrapper = tmp_path / "nsenter-authorized"
+    source = tmp_path / "ms3"
+    source.mkdir()
+
+    monkeypatch.setattr(lab, "TOOLS", tools)
+    monkeypatch.setattr(lab, "PRIVILEGED_NSENTER", wrapper)
+    monkeypatch.setattr(lab, "PRIVILEGED_NSENTER_HELPER", helper)
+    monkeypatch.setattr(lab, "MS3_SOURCE", source)
+    monkeypatch.setattr(lab, "MS3_RUNTIME", tmp_path / "runtime")
+    monkeypatch.setattr(lab, "DOCKER_SOCKET", tmp_path / "docker.sock")
+    monkeypatch.setattr(lab.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(lab.os, "getuid", lambda: 1000)
+    monkeypatch.setattr(lab.os, "getgid", lambda: 1000)
+    monkeypatch.setattr(grp, "getgrnam", lambda _name: SimpleNamespace(gr_gid=108))
+    monkeypatch.setattr(
+        lab.shutil,
+        "which",
+        lambda name: {
+            "uv": "/usr/bin/uv",
+            "nsenter": "/usr/bin/nsenter",
+            "setpriv": "/usr/bin/setpriv",
+            "sudo": "/usr/bin/sudo",
+        }.get(name),
+    )
+    original_stat = Path.stat
+
+    def fake_stat(path, *args, **kwargs):
+        if path == lab.DOCKER_SOCKET:
+            return SimpleNamespace(
+            st_mode=stat.S_IFSOCK | 0o660,
+            st_uid=0,
+            st_gid=108,
+            )
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setattr(lab, "_run", lambda *_args, **_kwargs: "")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(returncode=0),
+    )
+
+    assert lab.prepare_runtime() == tmp_path / "runtime" / "bin" / "python"
+    assert wrapper.read_text(encoding="utf-8") == (
+        "#!/bin/sh\n"
+        f"exec /usr/bin/sudo -n {helper} \"$@\"\n"
+    )
+    assert stat.S_IMODE(wrapper.stat().st_mode) == 0o700
+
+
+def test_a2_topology_restore_gate_requires_closed_clean_journal_and_released_lock(
+    tmp_path,
+):
+    from types import SimpleNamespace
+    from scripts.stage6_b5_lab import _validate_a2_topology_restore_gate
+
+    result = SimpleNamespace(
+        to_dict=lambda: {
+            "inventory": {
+                "report_id": "report-1",
+                "items": [
+                    {"classification": "complete_recoverable"},
+                ],
+            },
+            "actions": [
+                {
+                    "candidate_id": "candidate-1",
+                    "action": "associate_complete",
+                    "outcome": "associated",
+                }
+            ],
+            "decisions": [{"outcome": "approved"}],
+        }
+    )
+    journal_path = tmp_path / "offline.journal.jsonl"
+    lock_path = tmp_path / "offline.lock"
+    lock_path.write_bytes(b"released")
+    run_records = [
+        {"run_id": "run-1", "event": "run_started"},
+        {"run_id": "run-1", "event": "offline_window_opened"},
+        {
+            "run_id": "run-1",
+            "event": "offline_inventory_completed",
+            "report_id": "report-1",
+        },
+        {
+            "run_id": "run-1",
+            "event": "candidate_approval_granted",
+            "report_id": "report-1",
+            "candidate_id": "candidate-1",
+            "action": "associate_complete",
+        },
+        {"run_id": "run-1", "event": "offline_window_closed"},
+    ]
+
+    assert _validate_a2_topology_restore_gate(
+        result,
+        journal_path=journal_path,
+        lock_path=lock_path,
+        read_journal=lambda _path: run_records,
+        read_lock_state=lambda content: (
+            {"state": "released"} if content == b"released" else None
+        ),
+    ) == ("report-1", "run-1")
+
+    for invalid_records in (
+        [*run_records[:-1], {"run_id": "run-1", "event": "offline_window_revoked"}],
+        [*run_records, {"run_id": "run-1", "event": "candidate_action_result", "outcome": "ambiguous"}],
+        [*run_records, {"run_id": "run-1", "event": "run_aborted"}],
+    ):
+        with pytest.raises(RuntimeError, match="refusing topology restoration"):
+            _validate_a2_topology_restore_gate(
+                result,
+                journal_path=journal_path,
+                lock_path=lock_path,
+                read_journal=lambda _path, records=invalid_records: records,
+                read_lock_state=lambda _content: {"state": "released"},
+            )
+
+    with pytest.raises(RuntimeError, match="lock is not released"):
+        _validate_a2_topology_restore_gate(
+            result,
+            journal_path=journal_path,
+            lock_path=lock_path,
+            read_journal=lambda _path: run_records,
+            read_lock_state=lambda _content: {"state": "recovery_required"},
+        )
 
 
 def test_b5_preflight_provider_preserves_post_restore_emptiness_for_ms3_gate(
@@ -761,7 +1177,7 @@ class _RestoreCollectionObserver(DockerRestorePreflightObserver):
     def _project_containers(self, project):
         self.clock.value += self.clock.step
         source = project == self.identity.source_project
-        name = f"{project}_default"
+        name = f"{project}_writers" if source else f"{project}_restore_internal"
         mongo_id = ("a" if source else "b") * 64
         mongo = {
             "Id": mongo_id,
@@ -780,9 +1196,14 @@ class _RestoreCollectionObserver(DockerRestorePreflightObserver):
             },
             "NetworkSettings": {
                 "Networks": {
-                    name: {
-                        "IPAddress": "172.30.0.2" if source else "172.31.0.2"
-                    }
+                    **(
+                        {
+                            f"{project}_writers": {"IPAddress": "172.30.0.2"},
+                            f"{project}_control": {"IPAddress": "172.30.1.2"},
+                        }
+                        if source
+                        else {name: {"IPAddress": "172.31.0.2"}}
+                    )
                 },
                 "Ports": {"27017/tcp": None},
             },
@@ -795,7 +1216,32 @@ class _RestoreCollectionObserver(DockerRestorePreflightObserver):
             ],
         }
         if source:
-            return {"mongo": mongo}
+            services = {"mongo": mongo}
+            for service in (
+                "writer", "restart_probe", "external", "controller", "offline"
+            ):
+                services[service] = {
+                    "Id": (service[0] * 64),
+                    "Config": {
+                        "Labels": {
+                            "com.docker.compose.project": project,
+                            "com.docker.compose.service": service,
+                        }
+                    },
+                    "State": {"Status": "running"},
+                    "HostConfig": {
+                        "Privileged": False,
+                        "NetworkMode": f"{project}_writers",
+                        "RestartPolicy": {
+                            "Name": (
+                                "unless-stopped"
+                                if service in {"writer", "restart_probe"}
+                                else "no"
+                            )
+                        },
+                    },
+                }
+            return services
         context = {
             "Id": "c" * 64,
             "Config": {
@@ -819,10 +1265,22 @@ class _RestoreCollectionObserver(DockerRestorePreflightObserver):
     def _project_networks(self, project):
         self.clock.value += self.clock.step
         source = project == self.identity.source_project
+        if source:
+            return [
+                {
+                    "Id": f"{index + 1:x}" * 64,
+                    "Name": f"{project}_{name}",
+                    "Internal": name in {"offline", "external"},
+                    "Labels": {"com.docker.compose.project": project},
+                }
+                for index, name in enumerate(
+                    ("writers", "control", "offline", "external")
+                )
+            ]
         return [
             {
-                "Id": "1" * 64 if source else "2" * 64,
-                "Name": f"{project}_default",
+                "Id": "5" * 64,
+                "Name": f"{project}_restore_internal",
                 "Internal": True,
                 "Labels": {"com.docker.compose.project": project},
             }
@@ -830,6 +1288,9 @@ class _RestoreCollectionObserver(DockerRestorePreflightObserver):
 
     def _project_volumes(self, project):
         self.clock.value += self.clock.step
+        suffixes = ("mongo_data",) if project == self.identity.source_project else (
+            "mongo_data", "mongo_config"
+        )
         return [
             {
                 "Name": f"{project}_{suffix}",
@@ -840,7 +1301,7 @@ class _RestoreCollectionObserver(DockerRestorePreflightObserver):
                     "com.docker.compose.volume": suffix,
                 },
             }
-            for suffix in ("mongo_data", "mongo_config")
+            for suffix in suffixes
         ]
 
     def _root_probe(self, container_id):

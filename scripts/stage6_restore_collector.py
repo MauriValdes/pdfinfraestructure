@@ -238,13 +238,17 @@ class DockerRestorePreflightObserver:
             "network", "ls", "-q", "--filter", f"label=com.docker.compose.project={project}"
         )
         ids = [item for item in raw_ids.splitlines() if item]
-        if len(ids) != 1:
+        expected_count = 4 if project == self.identity.source_project else 1
+        if len(ids) != expected_count:
             raise RuntimeError("live project network inventory is incomplete")
         networks = json.loads(self._run("network", "inspect", *ids))
         if (
             not isinstance(networks, list)
-            or len(networks) != 1
-            or networks[0].get("Labels", {}).get("com.docker.compose.project") != project
+            or len(networks) != expected_count
+            or any(
+                network.get("Labels", {}).get("com.docker.compose.project") != project
+                for network in networks
+            )
         ):
             raise RuntimeError("live project network ownership mismatch")
         return networks
@@ -254,10 +258,13 @@ class DockerRestorePreflightObserver:
             "volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={project}"
         )
         names = [item for item in raw_names.splitlines() if item]
-        if set(names) != {f"{project}_mongo_data", f"{project}_mongo_config"}:
+        expected_names = {f"{project}_mongo_data"}
+        if project == self.identity.target_project:
+            expected_names.add(f"{project}_mongo_config")
+        if set(names) != expected_names:
             raise RuntimeError("live project volume inventory is incomplete")
         volumes = json.loads(self._run("volume", "inspect", *names))
-        if not isinstance(volumes, list) or len(volumes) != 2:
+        if not isinstance(volumes, list) or len(volumes) != len(expected_names):
             raise RuntimeError("live project volume inspection is ambiguous")
         for volume in volumes:
             labels = volume.get("Labels") or {}
@@ -395,7 +402,15 @@ class DockerRestorePreflightObserver:
 
         source = self._project_containers(identity.source_project)
         destination = self._project_containers(identity.target_project)
-        if set(source) != {identity.source_service} or set(destination) != {
+        expected_source_services = {
+            identity.source_service,
+            "writer",
+            "restart_probe",
+            "external",
+            "controller",
+            "offline",
+        }
+        if set(source) != expected_source_services or set(destination) != {
             identity.target_service,
             identity.context_service,
         }:
@@ -418,21 +433,52 @@ class DockerRestorePreflightObserver:
                     or container.get("HostConfig", {})
                     .get("RestartPolicy", {})
                     .get("Name")
-                    != "no"
+                    != (
+                        "unless-stopped"
+                        if project == identity.source_project
+                        and service in {"writer", "restart_probe"}
+                        else "no"
+                    )
                 ):
                     raise RuntimeError("B5 container runtime identity/policy check failed")
 
         source_networks = self._project_networks(identity.source_project)
         target_networks = self._project_networks(identity.target_project)
-        source_net = source_networks[0]
+        source_networks_by_name = {
+            network.get("Name"): network for network in source_networks
+        }
+        expected_source_network_names = {
+            f"{identity.source_project}_{name}"
+            for name in ("writers", "control", "offline", "external")
+        }
+        if set(source_networks_by_name) != expected_source_network_names:
+            raise RuntimeError("B5 source network inventory is unexpected")
+        source_net = source_networks_by_name[
+            f"{identity.source_project}_writers"
+        ]
+        source_net_ids = {network.get("Id") for network in source_networks}
+        target_network_names = {network.get("Name") for network in target_networks}
+        if target_network_names != {f"{identity.target_project}_restore_internal"}:
+            raise RuntimeError("B5 restore network inventory is unexpected")
         target_net = target_networks[0]
         source_net_id = source_net.get("Id")
         target_net_id = target_net.get("Id")
         if (
-            not isinstance(source_net_id, str)
+            len(source_net_ids) != 4
+            or any(not isinstance(network_id, str) for network_id in source_net_ids)
+            or not isinstance(source_net_id, str)
             or not isinstance(target_net_id, str)
-            or source_net_id == target_net_id
-            or source_net.get("Internal") is not True
+            or target_net_id in source_net_ids
+            or source_net.get("Internal") is not False
+            or source_networks_by_name[f"{identity.source_project}_control"].get(
+                "Internal"
+            ) is not False
+            or source_networks_by_name[f"{identity.source_project}_offline"].get(
+                "Internal"
+            ) is not True
+            or source_networks_by_name[f"{identity.source_project}_external"].get(
+                "Internal"
+            ) is not True
             or target_net.get("Internal") is not True
         ):
             raise RuntimeError("B5 source/restore networks are not isolated")
@@ -445,10 +491,14 @@ class DockerRestorePreflightObserver:
         )
         context_networks = context.get("NetworkSettings", {}).get("Networks") or {}
         if (
-            set(source_container_networks) != {source_net.get("Name")}
+            set(source_container_networks)
+            != {
+                f"{identity.source_project}_writers",
+                f"{identity.source_project}_control",
+            }
             or set(mongo_container_networks) != {target_net.get("Name")}
             or set(context_networks) != {target_net.get("Name")}
-            or source_net_id in {target_net_id}
+            or source_net_ids.intersection({target_net_id})
         ):
             raise RuntimeError("restore context has an unexpected network route")
         source_address = source_container_networks[source_net["Name"]].get("IPAddress")
@@ -568,7 +618,7 @@ class DockerRestorePreflightObserver:
             target_container_id=target_container_id,
             source_container_id=source_container_id,
             target_network_ids=(target_net_id,),
-            source_network_ids=(source_net_id,),
+            source_network_ids=tuple(sorted(source_net_ids)),
             target_running=True,
             source_running=True,
             target_identity_observed=(
@@ -580,7 +630,7 @@ class DockerRestorePreflightObserver:
                 and target_data_volume.get("Name")
                 == f"{identity.target_project}_mongo_data"
             ),
-            writer_inventory_complete=True,
+            writer_inventory_complete=set(source) == expected_source_services,
             source_probe_outcome=(
                 "blocked_by_isolation"
                 if probe.get("source_blocked") is True
@@ -627,7 +677,7 @@ class DockerRestorePreflightObserver:
             target_project=identity.target_project,
             restore_context_container_id=context.get("Id", ""),
             target_network_names=(target_net.get("Name", ""),),
-            source_network_names=(source_net.get("Name", ""),),
+            source_network_names=tuple(sorted(source_networks_by_name)),
             target_volume_names=target_volume_names,
             source_volume_names=source_volume_names,
             target_volume_name=target_data_volume.get("Name", ""),
@@ -635,11 +685,11 @@ class DockerRestorePreflightObserver:
             target_volume_scope=target_data_volume.get("Scope", ""),
             restart_policies_disabled=True,
             host_ports_unpublished=host_ports_unpublished,
-            no_writer_containers=(
-                set(source) == {identity.source_service}
-                and set(destination)
-                == {identity.target_service, identity.context_service}
-            ),
+            no_writer_containers=not {
+                "writer",
+                "restart_probe",
+                "external",
+            }.intersection(destination),
             inspector_identity_observed=(
                 inspector_role_minimal
                 and probe.get("inspector_authenticated") is True

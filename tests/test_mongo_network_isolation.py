@@ -297,6 +297,91 @@ def test_recover_mongo_rejects_active_writer_before_mutation(tmp_path, monkeypat
     assert runner.commands == []
 
 
+def test_restore_initial_topology_requires_explicit_successful_cycle_gate(
+    tmp_path, monkeypatch
+):
+    target = make_target(tmp_path)
+    runner = FakeRunner()
+    adapter = MongoNetworkIsolationAdapter(target, runner=runner)
+    snapshot = make_offline_snapshot(target, stop_writers=True)
+
+    async def snapshot_now():
+        return snapshot
+
+    monkeypatch.setattr(adapter, "_snapshot", snapshot_now)
+    with pytest.raises(IsolationError, match="confirmation required"):
+        asyncio.run(adapter.restore_initial_topology(operator_confirmation=""))
+    assert runner.commands == []
+
+
+def test_restore_initial_topology_requires_stopped_writers_before_mutation(
+    tmp_path, monkeypatch
+):
+    target = make_target(tmp_path)
+    runner = FakeRunner()
+    adapter = MongoNetworkIsolationAdapter(target, runner=runner)
+    snapshot = make_offline_snapshot(target, stop_writers=False)
+
+    async def snapshot_now():
+        return snapshot
+
+    monkeypatch.setattr(adapter, "_snapshot", snapshot_now)
+    with pytest.raises(IsolationError, match="every writer stopped"):
+        asyncio.run(
+            adapter.restore_initial_topology(
+                operator_confirmation=(
+                    "I_VERIFIED_A2_COMPLETED_WITH_CLOSED_WINDOW_AND_CLEAN_JOURNAL"
+                )
+            )
+        )
+    assert runner.commands == []
+
+
+def test_restore_initial_topology_reuses_resources_and_verifies_connectivity(
+    tmp_path, monkeypatch
+):
+    target = make_target(tmp_path)
+    runner = FakeRunner()
+    adapter = MongoNetworkIsolationAdapter(target, runner=runner)
+    before = make_offline_snapshot(target, stop_writers=True)
+    after = make_snapshot(target)
+    for service in target.writer_services:
+        after.containers[service]["HostConfig"]["RestartPolicy"]["Name"] = (
+            "unless-stopped"
+        )
+    snapshots = iter((before, after))
+
+    async def next_snapshot():
+        return next(snapshots)
+
+    probes = []
+
+    async def connected(service, operation, label, **kwargs):
+        probes.append((service, operation))
+        return {"ok": True}
+
+    monkeypatch.setattr(adapter, "_snapshot", next_snapshot)
+    monkeypatch.setattr(adapter, "_require_probe", connected)
+    evidence = asyncio.run(
+        adapter.restore_initial_topology(
+            operator_confirmation=(
+                "I_VERIFIED_A2_COMPLETED_WITH_CLOSED_WINDOW_AND_CLEAN_JOURNAL"
+            )
+        )
+    )
+
+    assert evidence.verified is True
+    assert evidence.simulated is False
+    assert evidence.details["same_volume"] is True
+    assert adapter._stage == "initial"
+    assert len(runner.commands) == 7
+    assert all(mutating for _argv, _timeout, mutating in runner.commands)
+    assert [service for service, _operation in probes] == [
+        target.controller_service,
+        *target.writer_services,
+    ]
+
+
 def test_preconditions_match_controller_pre_and_post_drain_phase(tmp_path, monkeypatch):
     target = make_target(tmp_path)
     adapter = MongoNetworkIsolationAdapter(target, runner=FakeRunner())
@@ -329,6 +414,7 @@ def test_window_validation_pins_container_network_volume_and_live_ips(tmp_path, 
         name: network["Id"] for name, network in snapshot.networks.items()
     }
     adapter._volume_identity = adapter._volume_fingerprint(snapshot.volume)
+    adapter._mongo_mount_identity = adapter._mongo_mount_fingerprint(snapshot)
     adapter._mongo_ips.update(snapshot.mongo_ips)
     adapter._window_identity = adapter._window_fingerprint(snapshot)
 
@@ -357,6 +443,7 @@ def _prepare_verified_offline_adapter(adapter, snapshot):
         name: network["Id"] for name, network in snapshot.networks.items()
     }
     adapter._volume_identity = adapter._volume_fingerprint(snapshot.volume)
+    adapter._mongo_mount_identity = adapter._mongo_mount_fingerprint(snapshot)
     adapter._mongo_ips.update(snapshot.mongo_ips)
     adapter._window_identity = adapter._window_fingerprint(snapshot)
 
