@@ -57,14 +57,28 @@ if [ "${1-}" = "--offline-probe-secret" ]; then
     case "$mongo_ids" in
         ''|*[!0-9a-f]*) reject ;;
     esac
-    [ "${#mongo_ids}" -eq 64 ] || reject
+    # Docker's `ps -q` defaults to 12-character abbreviated IDs. Resolve that
+    # unique project/service result with inspect, then bind all checks to the
+    # returned full container ID.
+    [ "${#mongo_ids}" -ge 12 ] && [ "${#mongo_ids}" -le 64 ] || reject
     mongo_identity=$(run_docker inspect --format \
         '{{.Id}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}' \
         "$mongo_ids") || reject
-    [ "$mongo_identity" = "$mongo_ids|$SOURCE_PROJECT|mongo|true|healthy" ] || reject
+    IFS='|' read -r mongo_full_id mongo_project mongo_service mongo_running mongo_health <<EOF
+$mongo_identity
+EOF
+    case "$mongo_full_id" in
+        ''|*[!0-9a-f]*) reject ;;
+    esac
+    [ "${#mongo_full_id}" -eq 64 ] || reject
+    case "$mongo_full_id" in "$mongo_ids"*) ;; *) reject ;; esac
+    [ "$mongo_project" = "$SOURCE_PROJECT" ] &&
+        [ "$mongo_service" = "mongo" ] &&
+        [ "$mongo_running" = "true" ] &&
+        [ "$mongo_health" = "healthy" ] || reject
     mongo_networks=$(run_docker inspect --format \
         '{{range $name, $network := .NetworkSettings.Networks}}{{println $name}}{{end}}' \
-        "$mongo_ids") || reject
+        "$mongo_full_id") || reject
     [ "$mongo_networks" = "$OFFLINE_NETWORK" ] || reject
     network_identity=$(run_docker network inspect --format \
         '{{.Internal}}|{{index .Labels "com.docker.compose.project"}}' \
@@ -74,7 +88,7 @@ if [ "${1-}" = "--offline-probe-secret" ]; then
     if [ "$#" -eq 11 ]; then
         mongo_ip=$(run_docker inspect --format \
             "{{(index .NetworkSettings.Networks \"$OFFLINE_NETWORK\").IPAddress}}" \
-            "$mongo_ids") || reject
+            "$mongo_full_id") || reject
         [ -n "$mongo_ip" ] && [ "${11}" = "$mongo_ip" ] || reject
     fi
 

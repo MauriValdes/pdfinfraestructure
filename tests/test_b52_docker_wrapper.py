@@ -47,7 +47,8 @@ def save_exec():
         json.dump(safe, stream)
 
 if argv and argv[0] == "ps":
-    print(mongo_id)
+    # Docker's `ps -q` returns the default 12-character abbreviated ID.
+    print(mongo_id[:12])
 elif argv and argv[0] == "network":
     print("true|" + project)
 elif argv and argv[0] == "inspect":
