@@ -1841,6 +1841,7 @@ class MongoNetworkIsolationAdapter:
             argv = [
                 "docker",
                 "exec",
+                "-T",
                 "--env",
                 "MONGO_URI",
                 container_id,

@@ -744,12 +744,19 @@ def test_offline_probe_uri_reaches_exec_environment_not_argv_or_logs(
 
     assert result == {"ok": True, "kind": "connected", "error": None}
     argv = captured["argv"]
-    assert (
+    assert tuple(argv) == (
+        "docker",
         "exec",
+        "-T",
         "--env",
         "MONGO_URI",
         "a" * 64,
-    ) == tuple(argv[argv.index("exec") : argv.index("exec") + 4])
+        "python",
+        "/lab/probe.py",
+        "once",
+        "ping",
+        "offline-readiness",
+    )
     assert backup_uri not in argv
     assert "secret-value" not in argv
     assert captured["env"]["MONGO_URI"] == backup_uri
