@@ -10,7 +10,9 @@ from __future__ import annotations
 import asyncio
 import importlib
 import ipaddress
+import os
 import re
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -161,7 +163,6 @@ class EffectiveRestorePreflightProvider:
             "validation_credential_valid": True,
             "validation_role_minimal": True,
             "validation_read_access": True,
-            "destination_empty": True,
             "isolated": True,
             "source_reachable": False,
             "api_active": False,
@@ -183,6 +184,8 @@ class EffectiveRestorePreflightProvider:
         }
         if any(getattr(observation, key) is not value for key, value in required.items()):
             raise RuntimeError("live restore preflight security gate failed")
+        if type(observation.destination_empty) is not bool:
+            raise RuntimeError("live restore destination emptiness was not observed")
         target_networks = observation.target_network_ids
         source_networks = observation.source_network_ids
         if (
@@ -248,6 +251,7 @@ class EffectiveRestorePreflightProvider:
             details={
                 **expected,
                 **required,
+                "destination_empty": observation.destination_empty,
                 "validation_authenticated_user": (
                     observation.validation_authenticated_user
                 ),
@@ -384,14 +388,159 @@ def build_b5_restore_preflight_provider(
     """Compose A4's fail-closed provider with the live B5 Docker/Mongo collector."""
     from scripts.stage6_restore_collector import DockerRestorePreflightObserver
 
-    observer = DockerRestorePreflightObserver(
+    collector = DockerRestorePreflightObserver(
         identity=identity,
         docker=docker,
         runner=runner,
     )
+
+    class _RestoreStageNeutralObserver:
+        """Collect truthful emptiness; MS3 selects pre- versus post-restore gate."""
+
+        def collect(self, target):
+            return collector.collect(target, require_empty=False)
+
     return EffectiveRestorePreflightProvider(
-        observer=observer,
+        observer=_RestoreStageNeutralObserver(),
         allowlist={identity.target_instance_id},
+    )
+
+
+def build_b5_restore_operations(
+    *,
+    identity,
+    ms3_source,
+    ms3_revision,
+    context_container_id,
+    mongo_container_id,
+    network_name,
+    restore_uri,
+    validation_uri,
+    backup_root,
+    lock_path,
+    evidence_path,
+    report_path,
+    audit_journal_path,
+    python,
+    operator_uid=None,
+    operator_gid=None,
+    nsenter="nsenter",
+    setpriv="setpriv",
+    docker_socket="/var/run/docker.sock",
+    docker="/snap/bin/docker",
+    runner=None,
+    tools_image="mongo:8.0.38",
+):
+    """Compose the published MS3 restore and context-validation interfaces for B5.
+
+    This constructs the workflow only. The restore remains an explicit later
+    operation; no backup, restore, validation, or approval is run here.
+    """
+    source = Path(ms3_source).resolve()
+    marker = source / ".source-revision"
+    if (
+        not marker.is_file()
+        or marker.read_text(encoding="ascii").strip() != ms3_revision
+        or not (source / "uv.lock").is_file()
+    ):
+        raise ValueError("the locked MS3 source snapshot is not verified")
+    parsed_restore = urlsplit(restore_uri)
+    parsed_validation = urlsplit(validation_uri)
+    if (
+        parsed_restore.scheme != "mongodb"
+        or not parsed_restore.hostname
+        or not parsed_restore.username
+        or not parsed_restore.password
+        or not parsed_restore.path
+        or parsed_validation.scheme != "mongodb"
+        or not parsed_validation.hostname
+        or not parsed_validation.username
+        or not parsed_validation.password
+        or not parsed_validation.path
+        or parsed_validation.username == parsed_restore.username
+        or parsed_validation.hostname != parsed_restore.hostname
+        or parsed_validation.port != parsed_restore.port
+        or parsed_validation.path != parsed_restore.path
+        or tools_image != "mongo:8.0.38"
+    ):
+        raise ValueError("B5 restore and read-only validation identities are incompatible")
+    if str(source) not in sys.path:
+        sys.path.insert(0, str(source))
+    importlib.invalidate_caches()
+
+    context_module = importlib.import_module("src.maintenance.restore_context")
+    restore_module = importlib.import_module("src.maintenance.backup_restore")
+    runtime_module = importlib.import_module("src.maintenance.restore_runtime")
+    context = context_module.RestoreContext(
+        container_id=context_container_id,
+        mongo_container_id=mongo_container_id,
+        network=network_name,
+        docker=docker,
+    )
+    facts = context.inspect()
+    target_ip = facts.get("target_ip")
+    if not isinstance(target_ip, str) or not target_ip:
+        raise RuntimeError("B5 restore destination IP was not verified")
+
+    userinfo = parsed_validation.netloc.rsplit("@", 1)[0]
+    port = f":{parsed_validation.port}" if parsed_validation.port else ""
+    read_only_uri = parsed_validation._replace(
+        netloc=f"{userinfo}@{target_ip}{port}"
+    ).geturl()
+
+    allowlist = {identity.target_instance_id}
+    provider = build_b5_restore_preflight_provider(
+        identity=identity,
+        docker=docker,
+        runner=runner,
+    )
+    restore_runner = restore_module.DockerExecMongoRestoreRunner(
+        context,
+        image=tools_image,
+        docker=docker,
+    )
+    if operator_uid is None and hasattr(os, "getuid"):
+        uid = os.getuid()
+        if uid == 0 and os.environ.get("SUDO_UID", "").isdigit():
+            uid = int(os.environ["SUDO_UID"])
+    else:
+        uid = operator_uid
+    if operator_gid is None and hasattr(os, "getgid"):
+        gid = os.getgid()
+        if gid == 0 and os.environ.get("SUDO_GID", "").isdigit():
+            gid = int(os.environ["SUDO_GID"])
+    else:
+        gid = operator_gid
+    validation_factory = runtime_module.RestoreContextValidationFactory(
+        context,
+        python=str(python),
+        repository_root=source,
+        operator_uid=uid,
+        operator_gid=gid,
+        evidence_path=evidence_path,
+        report_path=report_path,
+        audit_journal_path=audit_journal_path,
+        operator_lock_path=lock_path,
+        preflight_provider=provider,
+        allowlist=allowlist,
+        read_only_uri=read_only_uri,
+        read_only_role="pdfinfra_restore_validation_v1",
+        docker_socket=docker_socket,
+        nsenter=nsenter,
+        setpriv=setpriv,
+    )
+    workflow = runtime_module.build_isolated_restore(
+        preflight_provider=provider,
+        backup_root=backup_root,
+        lock_path=lock_path,
+        evidence_path=evidence_path,
+        allowlist=allowlist,
+        database_allowlist={identity.restore_database},
+        runner=restore_runner,
+    )
+    return runtime_module.BackupRestoreWorkflow(
+        restore=workflow,
+        validator_factory=validation_factory,
     )
 
 

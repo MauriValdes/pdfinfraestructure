@@ -1,6 +1,6 @@
 services:
   mongo:
-    image: mongo:8.0
+    image: mongo:8.0.38
     restart: "no"
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${STAGE6_BOOTSTRAP_USERNAME:?laboratory username required}

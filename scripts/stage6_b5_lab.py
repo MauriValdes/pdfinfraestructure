@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -25,15 +26,20 @@ INSTANCE_SOURCE = "b5-1-source-mongo-20261202"
 INSTANCE_TARGET = "b5-1-restore-mongo-20261202"
 DOCKER = "/snap/bin/docker"
 STATE = Path.home() / ".local" / "share" / "pdfinfraestructure" / "b5-1"
-MS3_COMMIT = "eec52d8377374eca031412b8daf2871cf8c159dd"
+MS3_COMMIT = "8fa37e1649d07cb830938c8eaed396ea1df645a4"
 MS3_CHECKOUT = ROOT.parent / "pdfcrudservice"
-MS3_SOURCE = STATE / "ms3-eec52d8"
+MS3_SOURCE = STATE / f"ms3-{MS3_COMMIT[:7]}"
+MS3_RUNTIME = STATE / "ms3-runtime"
 BACKUP_INPUT = STATE / "backup-input"
 SHARED_STATE = STATE / "shared-state"
 CONTEXT_ENV = STATE / "context.env"
+TOOLS = STATE / "tools"
+PRIVILEGED_NSENTER = TOOLS / "nsenter-authorized"
 
 
-def _run(argv: list[str], *, timeout: int = 180) -> str:
+def _run(
+    argv: list[str], *, timeout: int = 180, env: dict[str, str] | None = None
+) -> str:
     try:
         result = subprocess.run(
             argv,
@@ -41,6 +47,7 @@ def _run(argv: list[str], *, timeout: int = 180) -> str:
             text=True,
             timeout=timeout,
             check=False,
+            env=env,
         )
     except (OSError, subprocess.SubprocessError) as error:
         raise RuntimeError(f"B5 command failed ({type(error).__name__})") from error
@@ -73,6 +80,10 @@ def _prepare_ms3_source() -> None:
             or marker.read_text(encoding="ascii").strip() != MS3_COMMIT
             or not (MS3_SOURCE / "src" / "maintenance" / "restore_runtime.py").is_file()
             or not (MS3_SOURCE / "pyproject.toml").is_file()
+            or not (MS3_SOURCE / "uv.lock").is_file()
+            or not (
+                MS3_SOURCE / "src" / "maintenance" / "restore_validation_context.py"
+            ).is_file()
         ):
             raise RuntimeError("existing MS3 source snapshot is not verifiable")
         return
@@ -90,6 +101,7 @@ def _prepare_ms3_source() -> None:
                 f"--output={archive}",
                 MS3_COMMIT,
                 "pyproject.toml",
+                "uv.lock",
                 "src",
             ],
             capture_output=True,
@@ -109,6 +121,10 @@ def _prepare_ms3_source() -> None:
         if (
             not (snapshot / "src" / "maintenance" / "restore_runtime.py").is_file()
             or not (snapshot / "pyproject.toml").is_file()
+            or not (snapshot / "uv.lock").is_file()
+            or not (
+                snapshot / "src" / "maintenance" / "restore_validation_context.py"
+            ).is_file()
         ):
             raise RuntimeError("pinned MS3 export is incomplete")
         snapshot.rename(MS3_SOURCE)
@@ -155,6 +171,100 @@ def _prepare_context_paths() -> None:
         encoding="utf-8",
     )
     CONTEXT_ENV.chmod(0o600)
+
+
+def prepare_runtime() -> Path:
+    """Install the published MS3 lock into a private WSL venv, without Docker."""
+    import grp
+    import stat
+
+    if os.name != "posix" or os.geteuid() == 0:
+        raise RuntimeError("prepare the B5.2 runtime as the non-root WSL operator")
+    if os.getuid() < 1 or os.getgid() < 1:
+        raise RuntimeError("B5.2 requires a non-root WSL operator UID/GID")
+    uv = shutil.which("uv")
+    if not uv:
+        raise RuntimeError(
+            "uv is unavailable in WSL; install uv for the operator and retry prepare-runtime"
+        )
+    nsenter = shutil.which("nsenter")
+    setpriv = shutil.which("setpriv")
+    sudo = shutil.which("sudo")
+    if not nsenter or not setpriv or not sudo:
+        raise RuntimeError("B5.2 requires nsenter, setpriv and sudo in WSL")
+    socket = Path("/var/run/docker.sock")
+    try:
+        socket_info = socket.stat()
+    except OSError as error:
+        raise RuntimeError("the WSL Docker socket is unavailable") from error
+    if not stat.S_ISSOCK(socket_info.st_mode):
+        raise RuntimeError("the configured WSL Docker path is not a socket")
+    docker_gid = grp.getgrnam("docker").gr_gid
+    if socket_info.st_uid != 0 or socket_info.st_gid != docker_gid:
+        raise RuntimeError("the Docker socket ownership is not root:docker")
+    if (
+        socket_info.st_uid == os.getuid()
+        or socket_info.st_gid == os.getgid()
+        or socket_info.st_mode & stat.S_IRWXO
+    ):
+        raise RuntimeError(
+            "the Docker socket would be accessible after setpriv clears supplementary groups"
+        )
+
+    environment = os.environ.copy()
+    environment["UV_PROJECT_ENVIRONMENT"] = str(MS3_RUNTIME)
+    environment["UV_PYTHON_DOWNLOADS"] = "automatic"
+    _run(
+        [
+            uv,
+            "sync",
+            "--locked",
+            "--no-dev",
+            "--no-install-project",
+            "--python",
+            "3.12",
+            "--project",
+            str(MS3_SOURCE),
+        ],
+        timeout=1800,
+        env=environment,
+    )
+    python = MS3_RUNTIME / "bin" / "python"
+    check = subprocess.run(
+        [
+            uv,
+            "run",
+            "--locked",
+            "--project",
+            str(MS3_SOURCE),
+            str(python),
+            "-c",
+            (
+                "import motor,pymongo; "
+                "from src.maintenance.restore_context import RestoreContext; "
+                "from src.maintenance.backup_restore import DockerExecMongoRestoreRunner; "
+                "from src.maintenance.restore_runtime import RestoreContextValidationFactory; "
+                "from src.maintenance import restore_validation_context"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        env={
+            **environment,
+            "PYTHONPATH": str(MS3_SOURCE),
+        },
+    )
+    if check.returncode:
+        raise RuntimeError("locked MS3 restore runtime imports failed")
+    TOOLS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    PRIVILEGED_NSENTER.write_text(
+        f"#!/bin/sh\nexec {sudo} {nsenter} \"$@\"\n",
+        encoding="utf-8",
+    )
+    PRIVILEGED_NSENTER.chmod(0o700)
+    return python
 
 
 def _identity_config(*, source: bool) -> tuple[dict, dict[str, str]]:
@@ -416,6 +526,96 @@ def _write_evidence(state: Path) -> Path:
     return path
 
 
+def build_b52_operations(*, operator_uid=None, operator_gid=None):
+    """Build MS3's real restore workflow against the already-running B5 target."""
+    from scripts.stage6_operations import build_b5_restore_operations
+    from scripts.stage6_restore_collector import RestoreLabIdentity
+
+    if not (MS3_RUNTIME / "bin" / "python").is_file():
+        raise RuntimeError("run prepare-runtime before composing the B5.2 workflow")
+    if not PRIVILEGED_NSENTER.is_file():
+        raise RuntimeError("run prepare-runtime to create the authorized nsenter wrapper")
+    env_file = STATE / "target.env"
+    context_env = CONTEXT_ENV
+    mongo_ids = _compose(
+        TARGET_PROJECT,
+        env_file,
+        "--profile",
+        "restore",
+        "ps",
+        "-q",
+        "mongo",
+        extra_env_files=(context_env,),
+    ).splitlines()
+    context_ids = _compose(
+        TARGET_PROJECT,
+        env_file,
+        "--profile",
+        "restore",
+        "ps",
+        "-q",
+        "restore_context",
+        extra_env_files=(context_env,),
+    ).splitlines()
+    if (
+        len(mongo_ids) != 1
+        or len(context_ids) != 1
+        or not all(
+            re.fullmatch(r"[0-9a-fA-F]{12,64}", item)
+            for item in (mongo_ids[0], context_ids[0])
+        )
+    ):
+        raise RuntimeError("the existing B5 target/context containers are not uniquely running")
+    identity = RestoreLabIdentity(
+        source_project=SOURCE_PROJECT,
+        target_project=TARGET_PROJECT,
+        source_instance_id=INSTANCE_SOURCE,
+        target_instance_id=INSTANCE_TARGET,
+        source_database="b5_source_data",
+    )
+    env = _read_env(env_file)
+    shared_state = SHARED_STATE
+    return build_b5_restore_operations(
+        identity=identity,
+        ms3_source=MS3_SOURCE,
+        ms3_revision=MS3_COMMIT,
+        context_container_id=context_ids[0],
+        mongo_container_id=mongo_ids[0],
+        network_name=f"{TARGET_PROJECT}_default",
+        restore_uri=env["STAGE6_RESTORE_URI"],
+        validation_uri=env["STAGE6_VALIDATION_URI"],
+        backup_root=BACKUP_INPUT,
+        lock_path=shared_state / "restore.lock",
+        evidence_path=shared_state / "restore-evidence.json",
+        report_path=shared_state / "validation-report.json",
+        audit_journal_path=shared_state / "validation-audit.jsonl",
+        python=MS3_RUNTIME / "bin" / "python",
+        operator_uid=operator_uid,
+        operator_gid=operator_gid,
+        nsenter=str(PRIVILEGED_NSENTER),
+        setpriv=shutil.which("setpriv") or "/usr/bin/setpriv",
+    )
+
+
+def build_b52_target():
+    """Return the allowlisted MS3 RestoreTarget without printing its URI."""
+    import sys
+
+    source = str(MS3_SOURCE.resolve())
+    if source not in sys.path:
+        sys.path.insert(0, source)
+    module = __import__("src.maintenance.backup_restore", fromlist=["RestoreTarget"])
+    env = _read_env(STATE / "target.env")
+    return module.RestoreTarget(
+        uri=env["STAGE6_RESTORE_URI"],
+        database="stage6_restore",
+        instance_id=INSTANCE_TARGET,
+        allowlisted_instance_id=INSTANCE_TARGET,
+        isolated=True,
+        source_instance_id=INSTANCE_SOURCE,
+    )
+
+
 def _write_negative_evidence(state: Path) -> Path:
     from types import SimpleNamespace
 
@@ -504,11 +704,38 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
-        choices=("prepare", "provision", "collect", "integrate"),
+        choices=(
+            "prepare",
+            "prepare-runtime",
+            "provision",
+            "collect",
+            "integrate",
+            "b52-ready",
+        ),
     )
     action = parser.parse_args().action
     if action == "prepare":
         state = prepare()
+    elif action == "prepare-runtime":
+        prepare()
+        print(prepare_runtime())
+        state = None
+    elif action == "b52-ready":
+        state = None
+        build_b52_operations()
+        print(
+            json.dumps(
+                {
+                    "composed": True,
+                    "ms3_revision": MS3_COMMIT,
+                    "restore_tools_image": "mongo:8.0.38",
+                    "restore_entrypoint": "BackupRestoreWorkflow.restore_backup",
+                    "validation_entrypoint": "BackupRestoreWorkflow.validate",
+                    "processing_enabled": False,
+                },
+                sort_keys=True,
+            )
+        )
     elif action in {"provision", "integrate"}:
         state = provision()
     else:

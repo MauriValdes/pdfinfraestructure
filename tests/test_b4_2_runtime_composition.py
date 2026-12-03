@@ -386,12 +386,22 @@ def test_restore_preflight_requires_current_observed_complete_allowlisted_eviden
     assert evidence.details["source_volume_names"] == (
         "source-project_mongo_data",
     )
+    post_restore_observation = replace(observation, destination_empty=False)
+
+    class PostRestoreObserver:
+        def collect(self, selected_target):
+            assert selected_target is target
+            return post_restore_observation
+
+    post_restore_evidence = EffectiveRestorePreflightProvider(
+        observer=PostRestoreObserver(), allowlist={"target-uuid"}
+    ).inspect(target)
+    assert post_restore_evidence.details["destination_empty"] is False
 
 
 @pytest.mark.parametrize(
     "change",
     [
-        {"destination_empty": False},
         {"isolated": False},
         {"source_reachable": True},
         {"api_active": True},

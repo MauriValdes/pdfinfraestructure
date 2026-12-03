@@ -15,7 +15,10 @@ from scripts.stage6_restore_collector import (
     classify_currentop,
     authenticated_identity_matches,
 )
-from scripts.stage6_operations import build_b5_restore_preflight_provider
+from scripts.stage6_operations import (
+    build_b5_restore_operations,
+    build_b5_restore_preflight_provider,
+)
 
 
 def test_restore_user_must_match_the_complete_expected_privilege_profile():
@@ -193,6 +196,7 @@ def test_restore_context_contains_motor_and_the_database_tools_runtime_dependenc
     assert "libgssapi-krb5-2" in dockerfile
     assert "motor==3.7.1" in dockerfile
     assert "mongorestore" in dockerfile
+    assert "FROM mongo:8.0.38 AS mongo-tools" in dockerfile
 
 
 def test_b5_compose_has_separate_internal_default_networks_and_no_host_ports():
@@ -205,6 +209,7 @@ def test_b5_compose_has_separate_internal_default_networks_and_no_host_ports():
         .read_text(encoding="utf-8")
     )
     assert "ports:" not in compose
+    assert "image: mongo:8.0.38" in compose
     assert "internal: true" in compose
     assert 'profiles: ["restore"]' in compose
     assert "com.pdfinfra.stage6-b5" in compose
@@ -231,6 +236,136 @@ def test_b5_provision_supplies_context_interpolation_env_for_both_projects(
     lab.provision()
     assert calls[0][1]["extra_env_files"] == (lab.CONTEXT_ENV,)
     assert calls[1][1]["extra_env_files"] == (lab.CONTEXT_ENV,)
+
+
+def test_b5_preflight_provider_preserves_post_restore_emptiness_for_ms3_gate(
+    monkeypatch,
+):
+    calls = []
+
+    class FakeCollector:
+        def __init__(self, **_kwargs):
+            pass
+
+        def collect(self, target, *, require_empty=True):
+            calls.append((target, require_empty))
+            return SimpleNamespace(destination_empty=False)
+
+    monkeypatch.setattr(
+        collector_module, "DockerRestorePreflightObserver", FakeCollector
+    )
+    provider = build_b5_restore_preflight_provider(
+        identity=SimpleNamespace(target_instance_id="b5-target")
+    )
+    target = object()
+    result = provider.observer.collect(target)
+    assert result.destination_empty is False
+    assert calls == [(target, False)]
+
+
+def test_b52_composition_uses_published_ms3_interfaces_and_shared_paths(
+    monkeypatch, tmp_path
+):
+    import importlib
+    source = tmp_path / "ms3"
+    source.mkdir()
+    (source / ".source-revision").write_text("revision-1\n", encoding="ascii")
+    (source / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    python = tmp_path / "python"
+    python.write_text("", encoding="ascii")
+    calls = {}
+
+    class FakeRestoreContext:
+        def __init__(self, **kwargs):
+            calls["context"] = kwargs
+
+        def inspect(self):
+            return {"target_ip": "192.168.5.3"}
+
+    class FakeRestoreRunner:
+        def __init__(self, context, **kwargs):
+            calls["restore_runner_instance"] = self
+            calls["restore_runner"] = (context, kwargs)
+
+    class FakeValidationFactory:
+        def __init__(self, context, **kwargs):
+            calls["validation_factory"] = (context, kwargs)
+
+    class FakeRuntime:
+        RestoreContextValidationFactory = FakeValidationFactory
+
+        @staticmethod
+        def build_isolated_restore(**kwargs):
+            calls["restore"] = kwargs
+            return SimpleNamespace(**kwargs)
+
+        @staticmethod
+        def BackupRestoreWorkflow(**kwargs):
+            calls["workflow"] = kwargs
+            return SimpleNamespace(**kwargs)
+
+    modules = {
+        "src.maintenance.restore_context": SimpleNamespace(
+            RestoreContext=FakeRestoreContext
+        ),
+        "src.maintenance.backup_restore": SimpleNamespace(
+            DockerExecMongoRestoreRunner=FakeRestoreRunner
+        ),
+        "src.maintenance.restore_runtime": FakeRuntime,
+    }
+    original_import_module = importlib.import_module
+
+    def import_module(name, package=None):
+        if name in modules:
+            return modules[name]
+        return original_import_module(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", import_module)
+    identity = RestoreLabIdentity(
+        source_project="b5-source",
+        target_project="b5-target",
+        source_instance_id="source-id",
+        target_instance_id="target-id",
+        source_database="source-db",
+    )
+    result = build_b5_restore_operations(
+        identity=identity,
+        ms3_source=source,
+        ms3_revision="revision-1",
+        context_container_id="c" * 64,
+        mongo_container_id="m" * 64,
+        network_name="b5-target_default",
+        restore_uri="mongodb://restore:secret@mongo:27017/stage6_restore",
+        validation_uri=(
+            "mongodb://validator:secret2@mongo:27017/stage6_restore?authSource=stage6_restore"
+        ),
+        backup_root="/private/backup",
+        lock_path="/private/state/restore.lock",
+        evidence_path="/private/state/restore-evidence.json",
+        report_path="/private/state/validation-report.json",
+        audit_journal_path="/private/state/validation-audit.jsonl",
+        python=python,
+        operator_uid=1000,
+        operator_gid=1000,
+    )
+    assert calls["context"]["network"] == "b5-target_default"
+    assert calls["restore_runner"][1] == {
+        "image": "mongo:8.0.38",
+        "docker": "/snap/bin/docker",
+    }
+    assert calls["restore"]["backup_root"] == "/private/backup"
+    assert calls["restore"]["runner"] is calls["restore_runner_instance"]
+    factory = calls["validation_factory"][1]
+    assert factory["read_only_uri"].startswith(
+        "mongodb://validator:secret2@192.168.5.3:27017/"
+    )
+    assert factory["operator_lock_path"] == "/private/state/restore.lock"
+    assert factory["evidence_path"] == "/private/state/restore-evidence.json"
+    assert factory["report_path"] == "/private/state/validation-report.json"
+    assert factory["audit_journal_path"] == "/private/state/validation-audit.jsonl"
+    assert factory["read_only_role"] == "pdfinfra_restore_validation_v1"
+    assert result.restore.backup_root == "/private/backup"
+    assert result.restore.runner is calls["restore_runner_instance"]
 
 
 def test_currentop_classification_uses_effective_identities_and_contexts():
