@@ -692,7 +692,17 @@ def _validate_a2_topology_restore_gate(
     records = read_journal(journal_path)
     if not records:
         raise RuntimeError("A2 journal is empty; refusing topology restoration")
-    run_id = records[-1].get("run_id")
+    inventory_records = [
+        record
+        for record in records
+        if record.get("event") == "offline_inventory_completed"
+        and record.get("report_id") == report_id
+    ]
+    if len(inventory_records) != 1:
+        raise RuntimeError(
+            "A2 report does not identify exactly one journal run; refusing topology restoration"
+        )
+    run_id = inventory_records[0].get("run_id")
     run_records = [record for record in records if record.get("run_id") == run_id]
     if (
         not run_id
@@ -713,11 +723,16 @@ def _validate_a2_topology_restore_gate(
             for record in run_records
         )
         or any(
-            record.get("event") in {
-                "candidate_action_result",
-                "candidate_operation_result",
-            }
-            and "ambiguous" in str(record.get("outcome", "")).lower()
+            "ambiguous" in str(record.get("event", "")).lower()
+            or (
+                record.get("event") in {
+                    "candidate_action_result",
+                    "candidate_operation_result",
+                    "operation_outcome",
+                    "operation_outcome_ambiguous",
+                }
+                and "ambiguous" in str(record.get("outcome", "")).lower()
+            )
             for record in run_records
         )
         or any(
@@ -737,6 +752,46 @@ def _validate_a2_topology_restore_gate(
         raise RuntimeError(
             "A2 journal does not prove a clean closed window; refusing topology restoration"
         )
+    a2_end = max(
+        index
+        for index, record in enumerate(records)
+        if record.get("run_id") == run_id
+    )
+    later_records = records[a2_end + 1 :]
+    if later_records:
+        later_run_ids = {record.get("run_id") for record in later_records}
+        if len(later_run_ids) != 1 or None in later_run_ids:
+            raise RuntimeError(
+                "journal has unsafe records after A2; refusing topology restoration"
+            )
+        later_run_id = next(iter(later_run_ids))
+        later_run = [
+            record
+            for record in later_records
+            if record.get("run_id") == later_run_id
+        ]
+        later_events = [record.get("event") for record in later_run]
+        if (
+            len(later_run) != 4
+            or later_events
+            != [
+                "run_started",
+                "operation_started",
+                "operation_outcome_ambiguous",
+                "run_aborted",
+            ]
+            or later_run[0].get("phase") != "preflight"
+            or later_run[1].get("phase") != "preflight"
+            or later_run[1].get("operation") != "validate_preconditions"
+            or later_run[2].get("phase") != "preflight"
+            or later_run[2].get("operation") != "validate_preconditions"
+            or later_run[2].get("error_type") != "IsolationError"
+            or later_run[3].get("phase") != "aborted"
+            or later_run[3].get("safe_to_mutate") is not False
+        ):
+            raise RuntimeError(
+                "journal has unsafe records after A2; refusing topology restoration"
+            )
     lock_state = read_lock_state(lock_path.read_bytes())
     if not isinstance(lock_state, dict) or lock_state.get("state") != "released":
         raise RuntimeError(

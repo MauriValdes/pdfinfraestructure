@@ -661,6 +661,106 @@ def test_a2_topology_restore_gate_requires_closed_clean_journal_and_released_loc
         )
 
 
+def test_a2_topology_restore_gate_finds_report_run_before_safe_preflight_abort(
+    tmp_path,
+):
+    from types import SimpleNamespace
+    from scripts.stage6_b5_lab import _validate_a2_topology_restore_gate
+
+    result = SimpleNamespace(
+        to_dict=lambda: {
+            "inventory": {"report_id": "report-a2", "items": []},
+            "actions": [],
+            "decisions": [],
+        }
+    )
+    journal_path = tmp_path / "offline.journal.jsonl"
+    lock_path = tmp_path / "offline.lock"
+    lock_path.write_bytes(b"released")
+    records = [
+        {"run_id": "a2-run", "event": "run_started"},
+        {"run_id": "a2-run", "event": "offline_window_opened"},
+        {
+            "run_id": "a2-run",
+            "event": "offline_inventory_completed",
+            "report_id": "report-a2",
+        },
+        {"run_id": "a2-run", "event": "offline_window_closed"},
+        {
+            "run_id": "a3-run",
+            "event": "run_started",
+            "phase": "preflight",
+        },
+        {
+            "run_id": "a3-run",
+            "event": "operation_started",
+            "operation": "validate_preconditions",
+            "phase": "preflight",
+        },
+        {
+            "run_id": "a3-run",
+            "event": "operation_outcome_ambiguous",
+            "operation": "validate_preconditions",
+            "phase": "preflight",
+            "error_type": "IsolationError",
+        },
+        {
+            "run_id": "a3-run",
+            "event": "run_aborted",
+            "phase": "aborted",
+            "safe_to_mutate": False,
+        },
+    ]
+
+    assert _validate_a2_topology_restore_gate(
+        result,
+        journal_path=journal_path,
+        lock_path=lock_path,
+        read_journal=lambda _path: records,
+        read_lock_state=lambda _content: {"state": "released"},
+    ) == ("report-a2", "a2-run")
+
+    unsafe_suffixes = (
+        [
+            *records[:-1],
+            {
+                "run_id": "a3-run",
+                "event": "operation_started",
+                "operation": "create_backup",
+                "phase": "backup",
+            },
+            records[-1],
+        ],
+        [
+            *records[:-1],
+            {
+                "run_id": "a3-run",
+                "event": "operation_completed",
+                "operation": "mutate_source",
+                "phase": "preflight",
+            },
+            records[-1],
+        ],
+        [
+            *records[:-1],
+            {
+                **records[-1],
+                "safe_to_mutate": True,
+            },
+        ],
+        records[:-1],
+    )
+    for invalid_records in unsafe_suffixes:
+        with pytest.raises(RuntimeError, match="refusing topology restoration"):
+            _validate_a2_topology_restore_gate(
+                result,
+                journal_path=journal_path,
+                lock_path=lock_path,
+                read_journal=lambda _path, value=invalid_records: value,
+                read_lock_state=lambda _content: {"state": "released"},
+            )
+
+
 def test_b5_preflight_provider_preserves_post_restore_emptiness_for_ms3_gate(
     monkeypatch,
 ):
