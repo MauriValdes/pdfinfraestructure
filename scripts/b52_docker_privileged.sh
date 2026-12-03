@@ -1,0 +1,123 @@
+#!/bin/sh
+set -eu
+
+DOCKER=/usr/bin/docker
+DOCKER_HOST=unix:///run/docker-stage6/docker.sock
+DOCKER_PATH=/usr/sbin:/usr/bin:/sbin:/bin
+SOURCE_PROJECT=b52-execution-source-20261203
+OFFLINE_NETWORK=${SOURCE_PROJECT}_offline
+
+reject() {
+    echo "B5.2 Docker command is not authorized" >&2
+    exit 64
+}
+
+run_docker() {
+    /usr/bin/env -i \
+        PATH="$DOCKER_PATH" \
+        HOME=/root \
+        DOCKER_HOST="$DOCKER_HOST" \
+        "$DOCKER" --host "$DOCKER_HOST" "$@"
+}
+
+if [ "${1-}" = "--offline-probe-secret" ]; then
+    shift
+    [ "$#" -eq 10 ] || [ "$#" -eq 11 ] || reject
+    [ "$1" = "exec" ] &&
+        [ "$2" = "-T" ] &&
+        [ "$3" = "--env" ] &&
+        [ "$4" = "MONGO_URI" ] &&
+        [ "$6" = "python" ] &&
+        [ "$7" = "/lab/probe.py" ] &&
+        [ "$8" = "once" ] &&
+        [ "$9" = "ping" ] || reject
+
+    container_id=$5
+    label=${10}
+    case "$container_id" in
+        ''|*[!0-9a-f]*) reject ;;
+    esac
+    [ "${#container_id}" -eq 64 ] || reject
+    case "$label" in
+        ''|*[!A-Za-z0-9_.:-]*) reject ;;
+    esac
+
+    target_identity=$(run_docker inspect --format \
+        '{{.Id}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.State.Running}}' \
+        "$container_id") || reject
+    [ "$target_identity" = "$container_id|$SOURCE_PROJECT|offline|true" ] || reject
+    target_networks=$(run_docker inspect --format \
+        '{{range $name, $network := .NetworkSettings.Networks}}{{println $name}}{{end}}' \
+        "$container_id") || reject
+    [ "$target_networks" = "$OFFLINE_NETWORK" ] || reject
+
+    mongo_ids=$(run_docker ps -aq \
+        --filter "label=com.docker.compose.project=$SOURCE_PROJECT" \
+        --filter "label=com.docker.compose.service=mongo") || reject
+    case "$mongo_ids" in
+        ''|*[!0-9a-f]*) reject ;;
+    esac
+    [ "${#mongo_ids}" -eq 64 ] || reject
+    mongo_identity=$(run_docker inspect --format \
+        '{{.Id}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}' \
+        "$mongo_ids") || reject
+    [ "$mongo_identity" = "$mongo_ids|$SOURCE_PROJECT|mongo|true|healthy" ] || reject
+    mongo_networks=$(run_docker inspect --format \
+        '{{range $name, $network := .NetworkSettings.Networks}}{{println $name}}{{end}}' \
+        "$mongo_ids") || reject
+    [ "$mongo_networks" = "$OFFLINE_NETWORK" ] || reject
+    network_identity=$(run_docker network inspect --format \
+        '{{.Internal}}|{{index .Labels "com.docker.compose.project"}}' \
+        "$OFFLINE_NETWORK") || reject
+    [ "$network_identity" = "true|$SOURCE_PROJECT" ] || reject
+
+    if [ "$#" -eq 11 ]; then
+        mongo_ip=$(run_docker inspect --format \
+            "{{(index .NetworkSettings.Networks \"$OFFLINE_NETWORK\").IPAddress}}" \
+            "$mongo_ids") || reject
+        [ -n "$mongo_ip" ] && [ "${11}" = "$mongo_ip" ] || reject
+    fi
+
+    # Read the one-use secret only after command, container, project, health,
+    # and network validation. env -i remains the process boundary; only this
+    # already-authorized probe child receives MONGO_URI in its environment.
+    exec /usr/bin/env -i \
+        PATH="$DOCKER_PATH" \
+        HOME=/root \
+        DOCKER_HOST="$DOCKER_HOST" \
+        /bin/sh -c '
+            IFS= read -r probe_uri || [ -n "${probe_uri:-}" ] || exit 64
+            [ -n "${probe_uri:-}" ] || exit 64
+            case "$probe_uri" in mongodb://*) ;; *) exit 64 ;; esac
+            if IFS= read -r trailing; then exit 64; fi
+            unset PWD
+            export MONGO_URI="$probe_uri"
+            exec /usr/bin/docker --host unix:///run/docker-stage6/docker.sock "$@"
+        ' b52-offline-probe "$@"
+fi
+
+[ "$#" -gt 0 ] || reject
+case "$1" in
+    compose|network|volume|container|inspect|update|stop|start|exec|run|create|rm|image|info|ps|version) ;;
+    *) reject ;;
+esac
+
+previous=
+for arg in "$@"; do
+    case "$arg" in
+        -H|--host|--host=*|--context|--context=*|--config|--config=*|--tls|--tlsverify|MONGO_URI=*|--env=MONGO_URI=*)
+            echo "B5.2 Docker endpoint or secret override is forbidden" >&2
+            exit 64
+            ;;
+    esac
+    if [ "$previous" = "--env" ] && [ "$arg" = "MONGO_URI" ]; then
+        reject
+    fi
+    previous=$arg
+done
+
+exec /usr/bin/env -i \
+    PATH="$DOCKER_PATH" \
+    HOME=/root \
+    DOCKER_HOST="$DOCKER_HOST" \
+    "$DOCKER" --host "$DOCKER_HOST" "$@"
