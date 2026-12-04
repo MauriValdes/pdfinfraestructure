@@ -12,7 +12,7 @@ const composeFile = fileURLToPath(
 let project;
 const image = "mongo:8.0";
 const imageDigest =
-  "sha256:479e85ced54ffb8a40dade1dcde2da2a9ae858515b9415e9cc54bfb8f0575d01";
+  "sha256:bdc216e9d5a6ec2cfdac789b5832fdab64cd32055f59885cae918a92de63c361";
 const rootUser = "stage6_bootstrap";
 let fixturePort;
 let credentials;

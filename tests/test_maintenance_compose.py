@@ -11,10 +11,12 @@ PRIVILEGE_MATRIX = ROOT / "tests" / "mongo_privileges" / "roles.json"
 EXPECTED_EXISTING_SERVICES = {
     "traefik-public",
     "traefik-internal",
+    "docker-socket-proxy",
     "consul",
     "db",
     "extract-service",
     "crud-service",
+    "worker",
     "gateway-service",
     "controller",
     "offline",
