@@ -1,0 +1,157 @@
+{
+  "B5.1": {
+    "approved_equivalent": "live DockerRestorePreflightObserver.collect; verified=true; simulated=false",
+    "checks": {
+      "all_identities_provisioned": true,
+      "credential_valid": true,
+      "destination_empty": true,
+      "host_ports_unpublished": true,
+      "inspector_census_authenticated": true,
+      "inspector_identity_observed": true,
+      "inspector_role_minimal": true,
+      "isolated": true,
+      "mongo_version": "8.0.38",
+      "mongorestore_version": "100.20.1",
+      "restore_role_minimal": true,
+      "source_probe_outcome": "blocked_by_isolation",
+      "target_identity_observed": true,
+      "validation_credential_valid": true,
+      "validation_read_access": true,
+      "validation_role_minimal": true,
+      "validation_write_denied": true,
+      "writer_inventory_complete": true
+    },
+    "cleanup": "both disposable, labeled projects and all their containers/networks/volumes removed; private evidence retained",
+    "historical_original_handoff_found": false,
+    "private_observation_sha256": "82c24b3b6faef1ee1f6a3db24f4194ca01ff267357cb994132e0752f06798b75"
+  },
+  "B5.2_A4": {
+    "all_required_indexes_present": true,
+    "anomaly_count": 0,
+    "boundary": "isolated restore database; not reused by B5.3",
+    "counts": {
+      "by_status": {
+        "pending": 1
+      },
+      "chunks": 1,
+      "documents": 1,
+      "files": 1
+    },
+    "eligible_for_approval": true,
+    "processing_enabled": false,
+    "restore_archive_sha256": "c889e9938c455f3701c01054aad42d144993cca9ff296337b1e58a162175ac0e",
+    "restore_outcome": "completed",
+    "status": "previously approved; not repeated and not used for processing",
+    "validation_report_sha256": "8287f7c72b8fb3c0be27f4ac2e35e009deefb43b1599be7af2fe06137fd33ec8",
+    "validation_result": "complete"
+  },
+  "B5.3": {
+    "candidate_image_digests": {
+      "crud-service": "sha256:41c330e98320645b79b0ab862e81bcdddcf2053ac75534b6f30461abc53bb2e3",
+      "extract-service": "sha256:1c51bbb1658ba101a5787732158026bcd861dd47714ba299ecb1a0003941039d",
+      "gateway-service": "sha256:cc3ca0f8853d6f081f0470a5b320e4e85d8e167e9cbf9e1faed8fc3a00d534bc"
+    },
+    "corpus_files": 4,
+    "corpus_sha256": [
+      "a70771be544158c09608d6e14b023a29671ad6d10d0b918a83a2f0d289d6f170",
+      "77f59051afa70dcd9c5034c6d78a09401e2bd380700eda79f25ec66e2be77e52",
+      "3b5f5786b3939ac15a416cb31892e8048210b7eab6a4fd4b362969374de92ed7",
+      "c3a6adf2ee73366963fbde955dd6693352a05772b4fc8ada04cc9b9b1e023093"
+    ],
+    "durable_checks": {
+      "duplicate_reused_same_document": true,
+      "expected_size_and_page_count": true,
+      "original_pdf_sha256_matches_gridfs": true,
+      "synthetic_marker_confirmed_without_publishing_text": true
+    },
+    "known_observation": "Initial Traefik public socket mount resolved to the separate B5.2 daemon; no processing POST/data mutation occurred then. It was corrected to the dedicated B5.3 daemon socket before public route verification.",
+    "post_cleanup": {
+      "gridfs_chunks": 0,
+      "gridfs_files": 0,
+      "indexes_preserved": true,
+      "processed_pdfs": 0,
+      "services_left_running": true
+    },
+    "preflight": {
+      "consul": "healthy",
+      "crud_readiness": "healthy",
+      "mongo": "healthy",
+      "mongo_application_identity": "least-privilege app identity; administrative commands denied",
+      "ms2_health_http": 200,
+      "ms2_readiness_http": 200,
+      "passing_ms2_catalog_entries": 1,
+      "processed_pdfs_initial_count": 0,
+      "public_gateway_health_http": 200,
+      "worker_enabled": true,
+      "worker_runtime_inspector_credential_absent": true
+    },
+    "private_smoke_evidence_sha256": "e662612998c4856abddee266509f4d565087333cfc26e9cb3e3135f6007e8287",
+    "requests": {
+      "accepted_202": 4,
+      "correlation_ids_verified": 9,
+      "correlation_log_verification": {
+        "crud-service": {
+          "all_present": true,
+          "expected": 5,
+          "observed": 5
+        },
+        "extract-service": {
+          "all_present": true,
+          "expected": 4,
+          "observed": 4
+        },
+        "gateway-service": {
+          "all_present": true,
+          "expected": 5,
+          "observed": 5
+        },
+        "worker": {
+          "all_present": true,
+          "expected": 4,
+          "observed": 4
+        }
+      },
+      "duplicate_200": 1,
+      "empty_file_400": 1,
+      "invalid_mime_400": 1,
+      "malformed_pdf_422": 1,
+      "multipart_boundary_mismatch_400": 1,
+      "post_count": 9,
+      "post_retries": 0,
+      "unique_documents_completed": 4
+    },
+    "status": "passed; joint human approval recorded before requests; one window; no Vegeta"
+  },
+  "candidate_shas": {
+    "pdfapigateway": "4e2adf70365f9f33efbd36cf41f711c302315265",
+    "pdfcrudservice": "d551ef4dabc453927243e450c09cd636e2a9dcb4",
+    "pdfextractext": "801c20c3915c03a89904b4468a4e952e032a88f8",
+    "pdfinfraestructure": "6ce9097aa8bd0838de46628acdf96b9d9f9068d4"
+  },
+  "redaction": {
+    "PDF_bytes": false,
+    "container_ids_or_private_IPs": false,
+    "credentials": false,
+    "extracted_text": false,
+    "private_paths": false,
+    "raw_correlation_ids": false,
+    "raw_logs": false
+  },
+  "schema": "stage6-final-sanitized-evidence/v1",
+  "scope": "Stage 6 integration closure; not Stage 7 acceptance",
+  "verification": {
+    "async_e2e_harness_tests": "6 passed",
+    "compose_config": "valid",
+    "ms3_regression_mongo": "disposable MongoDB 8.0.38; exact test identities and least-privilege inspection role; cleaned after run",
+    "no_stage7": true,
+    "no_vegeta": true,
+    "pdfapigateway_full_suite": "256 passed",
+    "pdfcrudservice_full_suite": "2308 passed; 6 skipped; 43 warnings",
+    "pdfextractext_full_suite": "191 passed; 1 upstream fitz deprecation warning",
+    "pdfinfraestructure_focused_tests": "238 passed",
+    "test_only_corrections": [
+      "MS1 test imports Optional used in annotation",
+      "MS3 maintenance entrypoint test uses a class as a patchable constructor"
+    ]
+  }
+}
