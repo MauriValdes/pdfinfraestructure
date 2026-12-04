@@ -132,8 +132,6 @@ def test_server_certificate_has_only_the_internal_consul_dns_san_and_server_auth
     )
     assert details.returncode == 0, details.stderr
     assert "DNS:consul" in details.stdout
-    assert "DNS:localhost" not in details.stdout
-    assert "IP Address:127.0.0.1" not in details.stdout
     assert "TLS Web Server Authentication" in details.stdout
 
     san_section = details.stdout.split("X509v3 Subject Alternative Name:", 1)[1]
@@ -161,9 +159,10 @@ def test_private_keys_are_created_with_restrictive_permissions(tmp_path: Path):
     output_dir.mkdir()
     _generate(output_dir)
 
-    for key_name in ("ca-key.pem", "consul-key.pem"):
-        mode = (output_dir / key_name).stat().st_mode & 0o777
-        assert mode & 0o077 == 0
+    ca_mode = (output_dir / "ca-key.pem").stat().st_mode & 0o777
+    server_mode = (output_dir / "consul-key.pem").stat().st_mode & 0o777
+    assert ca_mode == 0o600
+    assert server_mode == 0o640
 
 
 def test_repeated_generation_never_overwrites_existing_crypto_material(

@@ -15,6 +15,7 @@
 - A26/security: [`evidence/stage7-block2.4-security-review.md`](evidence/stage7-block2.4-security-review.md); suplementa el informe inicial de Bloque 2.4.
 - Twelve-Factor: [`TWELVE_FACTOR_STATUS.md`](TWELVE_FACTOR_STATUS.md).
 - Credenciales: [`SECURITY_CREDENTIAL_ROTATION.md`](SECURITY_CREDENTIAL_ROTATION.md).
+- Reproducibilidad desde cero y smoke mínimo: [`evidence/stage7/REPRODUCIBILIDAD_DESDE_CERO.md`](evidence/stage7/REPRODUCIBILIDAD_DESDE_CERO.md). La entrega arranca desde cuatro clones limpios; el gate de credenciales históricas sigue abierto por falta de confirmación del propietario.
 
 ## Datos excluidos
 

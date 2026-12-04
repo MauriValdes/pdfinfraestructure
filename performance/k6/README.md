@@ -114,7 +114,7 @@ Todos los valores pueden sobrescribirse con variables de entorno (`VUS`, `DURATI
 3. **No ejecutar k6 y Vegeta simultáneamente.**
 4. **Verificar salud antes y después de cada prueba:** `GET /health` en MS1, MS3 y MS2.
 5. **No eliminar datos ni volúmenes de MongoDB.**
-6. **Vegeta NO está instalado** en este entorno. Solo está disponible k6.
+6. **k6 y Vegeta tienen usos/evidencias diferentes.** k6 ejecuta los escenarios HTTP de esta carpeta; Vegeta se utilizó para el E2E asíncrono A27 (ver `../async-e2e/README.md` y `A27_RESULTS.md`). No se ejecutan simultáneamente ni se repite aquí Vegeta.
 
 ## PDFs inline y fixtures
 

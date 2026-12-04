@@ -104,9 +104,8 @@ def _validate_material(
     ca_key, ca_cert, server_cert, server_key = (
         directory / name for name in names
     )
-    if os.name == "posix" and any(
-        key_path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO)
-        for key_path in (ca_key, server_key)
+    if os.name == "posix" and (
+        ca_key.stat().st_mode & 0o077 or server_key.stat().st_mode & 0o007
     ):
         raise CertificateGenerationError(
             "Private key permissions are not restrictive"
@@ -237,10 +236,11 @@ def _generate_staged(
         str(extensions),
     )
 
-    for key_name in (names[0], names[3]):
-        key_path = stage / key_name
-        if os.name == "posix":
-            key_path.chmod(0o600)
+    if os.name == "posix":
+        (stage / names[0]).chmod(0o600)
+        (stage / names[1]).chmod(0o644)
+        (stage / names[2]).chmod(0o644)
+        (stage / names[3]).chmod(0o640)
 
     _validate_material(executable, stage, names)
 

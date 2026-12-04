@@ -106,7 +106,8 @@ services:
       - "--entrypoints.internal.address=:8080"
       - "--api=false"
     environment:
-      CONSUL_HTTP_TOKEN: ${CONSUL_TRAEFIK_TOKEN:?Set CONSUL_TRAEFIK_TOKEN}
+      # Empty is deny-by-default during the isolated first-run bootstrap phase.
+      CONSUL_HTTP_TOKEN: ${CONSUL_TRAEFIK_TOKEN:-}
     user: "65532:65532"
     volumes:
       - ${CONSUL_TLS_HOST_DIR}/ca.pem:/consul/tls/ca.pem:ro
@@ -123,6 +124,8 @@ services:
     # pulled into the Alpine image through curl and not used by Consul itself.
     image: hashicorp/consul:2.1.1-ubi
     restart: unless-stopped
+    group_add:
+      - "${CONSUL_TLS_GID:-1000}"
     command: ["agent", "-config-file=/consul/config/server.hcl"]
     volumes:
       - consul_data:/consul/data
@@ -142,6 +145,32 @@ services:
       timeout: 5s
       retries: 5
       start_period: 20s
+    networks:
+      - integration_ms2
+
+  # One-shot local ACL bootstrap/provisioning. It runs only via `compose run`
+  # after the isolated Consul service is healthy; never part of normal runtime.
+  consul-setup:
+    image: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}-crud-service
+    build:
+      context: ../pdfcrudservice
+      dockerfile: Dockerfile
+    profiles: ["setup"]
+    user: "${LOCAL_SETUP_UID:-1000}:${LOCAL_SETUP_GID:-1000}"
+    group_add:
+      - "${CONSUL_TLS_GID:-1000}"
+    working_dir: /app
+    entrypoint: ["uv", "run", "--no-sync", "python", "-m", "scripts.local_setup"]
+    command: ["provision-consul"]
+    environment:
+      PYTHONPATH: /opt/setup
+      CONSUL_SETUP_URL: https://consul:8501
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}
+    volumes:
+      - .:/opt/setup
+    depends_on:
+      consul:
+        condition: service_healthy
     networks:
       - integration_ms2
 

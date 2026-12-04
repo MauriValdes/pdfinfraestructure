@@ -144,6 +144,13 @@ def test_consul_service_uses_the_approved_image_and_normal_agent_config():
     assert not re.search(r"(?m)^\s{4}ports\s*:", consul)
     assert not re.search(r"(?m)^\s{4}expose\s*:", consul)
 
+    setup = _service_block("consul-setup")
+    assert _list_values(setup, "profiles") == ["setup"]
+    assert _list_values(setup, "group_add") == ["${CONSUL_TLS_GID:-1000}"]
+    assert _list_values(setup, "volumes") == [".:/opt/setup"]
+    assert "https://consul:8501" in setup
+    assert not re.search(r"(?m)^\s{4}ports\s*:", setup)
+
 
 def test_consul_data_is_a_named_persistent_volume():
     consul = _service_block("consul")
@@ -275,7 +282,7 @@ def test_consul_runtime_secrets_are_centralized_without_committing_credentials()
     assert env_values["CONSUL_TLS_HOST_DIR"] == "./.secrets/consul/tls"
     assert env_values["CONSUL_URL_DOCKER"] == "https://consul:8501"
     assert not env_values["CONSUL_MS2_TOKEN"]
-    assert ".secrets/consul/" in GITIGNORE.read_text(encoding="utf-8")
+    assert ".secrets/" in GITIGNORE.read_text(encoding="utf-8")
 
     compose = _compose_source()
     assert compose.count("${CONSUL_MS2_TOKEN") == 1
@@ -334,7 +341,7 @@ def test_internal_traefik_uses_secure_restricted_consul_catalog_discovery():
     assert "--providers.consulcatalog.endpoint.tls.insecureskipverify=false" in command
     assert "--providers.consulcatalog.exposedbydefault=false" in command
     assert "--providers.consulcatalog.strictchecks=passing" in command
-    assert environment.get("CONSUL_HTTP_TOKEN") == "${CONSUL_TRAEFIK_TOKEN:?Set CONSUL_TRAEFIK_TOKEN}"
+    assert environment.get("CONSUL_HTTP_TOKEN") == "${CONSUL_TRAEFIK_TOKEN:-}"
     assert "CONSUL_MS2_TOKEN" not in environment
     assert "CONSUL_ADMIN_TOKEN" not in environment
     assert not re.search(r"(?i)(?:CONSUL_HTTP_TOKEN|endpoint\.token)=\S{8,}", flattened_command)
