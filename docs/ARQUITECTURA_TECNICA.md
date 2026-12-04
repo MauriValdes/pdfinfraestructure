@@ -1,8 +1,8 @@
 # ARQUITECTURA TÉCNICA — Sistema de Procesamiento de PDFs
 
 **Repositorio central:** `Microservicios/`  
-**Versión:** 1.6  
-**Fecha:** 2026-11-23  
+**Versión:** 1.8
+**Fecha:** 2026-11-30
 **Estado:** Documento de arquitectura para revisión y aprobación. No es especificación de implementación cerrada.
 
 ---
@@ -12,8 +12,8 @@
 | Campo | Valor |
 |-------|-------|
 | Título | Arquitectura Técnica — Procesamiento Asíncrono de Documentos PDF |
-| Versión | 1.6 |
-| Fecha | 2026-11-23 |
+| Versión | 1.9 |
+| Fecha | 2026-11-30 |
 | Alcance | Consolidador de las decisiones de arquitectura aprobadas (Acuerdos 1–10 y criterios cerrados de actualización v1.1 y v1.2) |
 | Tipo | Documento técnico de análisis y diseño |
 | Repositorios | `pdfapigateway`, `pdfextractext`, `pdfcrudservice`, `pdfinfraestructure` |
@@ -33,6 +33,12 @@
 | 1.4 | 2026-11-23 | Correcciones v1.4: Flujo 6 reordenado (Circuit Breaker se evalúa antes de incrementar `attempt_count`; `OPEN` no consume intentos); `upload_owner_id` separado de `worker_id` para la propiedad de carga de PDF; protección de cargas activas con renovación de lease y fencing antes de asociar `file_id`; respuesta `200 OK` al perder exclusividad de reserva `uploading` (recurso existente, puede seguir en `uploading`); sección 11.4b para recuperación de `processing` con lease vencido, distinta del polling de `pending`; sección 13 y 9.5 sincronizadas con reconciliadores de carga y leases de carga. |
 | 1.5 | 2026-11-23 | Correcciones v1.5: adquisición de exclusividad de carga `uploading` condicionada a lease vencido o ausencia de propietario vigente; renovación de `upload_lease_until` protegida por `upload_owner_id` y `upload_fencing_token` vigentes; reconciliador distingue explícitamente carga activa (lease vigente) de carga abandonada (lease vencido) y no interviene sobre cargas activas; limpieza GridFS no elimina archivos de carga con lease válido; matriz A09 ampliada con 8 escenarios de exclusividad y recuperación concurrente; sección 28 ampliada con verificaciones 24-37. |
 | 1.6 | 2026-11-23 | Correcciones v1.6: operación atómica final de asociación de `file_id` y transición a `pending` condicionada simultáneamente a `status=uploading`, `upload_owner_id` vigente, `upload_fencing_token` vigente, `upload_lease_until >= ahora` y ausencia de `file_id`; pérdida de propiedad interrumpe escritura GridFS antes de limpieza; doble protección con fencing token (propietario anterior) y lease vigente (vencimiento sin nuevo propietario); limpieza GridFS requiere cesación confirmada de escritura y no elimina archivos de carga activa; A09 incluye escenario explícito de lease vencido sin nuevo propietario y verificación de detención de escritura GridFS. |
+| 1.7 | 2026-11-30 | Incorporación de acuerdos de Etapa 5: versiones candidatas de Consul y Traefik sujetas a Unidad 5.1; seguridad ACL/TLS con mínimo privilegio; registro reconciliado por instancia MS2; readiness local; checks y enrutamiento Consul Catalog con fallback sujeto a validación; resiliencia ante caída de Consul; topología y escalamiento; precisiones A21–A24 y limitación de etiquetas de red en proyectos Compose alternativos. |
+| 1.8 | 2026-11-30 | Consolidación de las etapas 5 y 6: plan de unidades; contrato normativo de correlación HTTP y correlaciones durables; Maintenance, reconciliación segura, backup/restore, retry administrativo y condiciones de seguridad; actualización de responsabilidades, ramas y protocolo de trabajo paralelo. |
+| 1.9 | 2026-12-02 | Cierre documental de Etapa 5 (Unidad 5.10): incorpora evidencia final comunicada para 5.1–5.9, fija versiones Consul/Traefik y decisiones observadas, actualiza A21–A24 y estados; deja explícita como pendiente la resolución de redes para proyectos Compose alternativos. |
+| 1.10 | 2026-12-02 | Redes y nombres de recursos Compose pasan a ser project-scoped; etiquetas Docker interpolan la red efectiva; se preservan los nombres legacy de volúmenes para el proyecto oficial y se elimina `container_name` global. Pruebas estáticas pasan; validación real focalizada en WSL pendiente. |
+| 1.11 | 2026-12-02 | Aislamiento de descubrimiento Traefik Docker: las restricciones conservan `proxy.scope` y además exigen `com.docker.compose.project` igual al proyecto efectivo. Regresión real comunicada (5 HTTP 502/5 HTTP 200 con dos proyectos) y causa confirmada por ausencia del filtro de proyecto; pruebas estáticas pasan, replay real pendiente. |
+| 1.12 | 2026-12-02 | Cierre de Etapa 5: registra renderización y redes/volúmenes project-scoped para dos proyectos, aislamiento del descubrimiento Docker y resultados reales simultáneos 10/10 HTTP 200 por proyecto, así como la prueba de fallo aislado. La validación de enrutamiento público end-to-end y almacenamiento concurrente queda expresamente para Etapa 7. |
 
 ---
 
@@ -394,22 +400,21 @@ Consul es obligatorio por requerimiento académico.
 - MS3 → MongoDB utiliza DNS Docker.
 - No duplicar backends MS2 entre providers.
 
-#### Versión
+#### Versión y despliegue
 
-Fijar una versión estable y concreta de Consul en Docker Compose.
-
-No utilizar `latest`.
-
-El número exacto se verificará durante la preparación de la implementación, comprobando compatibilidad.
+- Versiones candidatas para la prueba de compatibilidad de la Unidad 5.1: `hashicorp/consul:2.1.0` y Traefik `v3.7.13`.
+- No se afirma que su compatibilidad o soporte conjunto estén demostrados; deben verificarse experimentalmente antes de declararlas definitivas.
+- Consul se ejecutará con un servidor, `bootstrap_expect=1`, modo normal (no `-dev`) y volumen independiente para `/consul/data`.
+- El nombre del nodo y el datacenter serán estables. No se implementará HA en esta etapa.
 
 #### Registro de réplicas
 
-- Registro mediante Consul Agent HTTP API al iniciar.
-- Cada instancia tiene un ID único.
-- Registrar dirección, puerto y health check.
-- Desregistro explícito al apagarse ordenadamente.
-- Las caídas abruptas se detectan mediante health checks.
-- Las instancias no saludables deben dejar de recibir tráfico.
+- Cada réplica MS2 se registra independientemente mediante Consul Agent API con identificador único y estable durante la vida del contenedor, nombre común de servicio, IP individual alcanzable y puerto real `8000`.
+- La dirección se resuelve automáticamente conforme a la topología Docker; `MS2_ADVERTISE_ADDRESS` permite override explícito. No registrar un hostname compartido.
+- En standalone el registro está deshabilitado por defecto. Por proceso se reutiliza una instancia de `httpx.AsyncClient`; no se añade SDK de Consul y HTTPX será dependencia runtime cuando corresponda.
+- Registro inicial asíncrono y no bloqueante, timeouts finitos, backoff exponencial con jitter acotado entre 1 y 30 segundos. La indisponibilidad de Consul no bloquea el arranque.
+- Una tarea única por proceso reconcilia periódicamente registros ausentes o divergentes y recupera tras reinicios de Consul, sin registrar de nuevo una instancia sana ni reiniciar continuamente sus checks.
+- En shutdown ordenado: marcar indisponibilidad local, cerrar admisión, detener reconciliación, intentar desregistro con timeout y cerrar cliente. El desregistro es best-effort. Las caídas abruptas se resuelven mediante checks y eliminación posterior de registros críticos.
 
 #### Arranque degradado
 
@@ -419,32 +424,31 @@ Si Consul no está disponible:
 - MS3 puede aceptar y almacenar documentos si MongoDB está disponible.
 - MS2 puede iniciar aunque no consiga registrarse.
 - Las instancias reintentan el registro.
-- El worker puede iniciar y reintentar la comunicación con Consul.
+- El worker inicia sin depender de Consul y utiliza el endpoint estable de Traefik interno.
 - Traefik interno puede carecer de rutas actualizadas.
-- Los trabajos permanecen persistidos en MongoDB hasta que exista una ruta válida hacia MS2.
+- Mientras no haya ruta disponible, se aplican la clasificación y los reintentos acotados existentes; al agotarlos o vencer la ventana del ciclo, el documento puede pasar a `failed` conforme a la política vigente. No se promete permanencia indefinida en `pending`.
 
 Consul no debe ser la fuente de verdad de los trabajos.
 
 #### Seguridad
 
-- No exponer la API administrativa de Consul públicamente.
-- ACL habilitadas.
-- Tokens con privilegios mínimos.
-- TLS para comunicaciones con Consul.
-- No guardar secretos en Consul KV inicialmente.
+- API interna de Consul sobre HTTPS con validación de CA; ACL habilitadas y política `deny` por defecto.
+- Token administrativo/bootstrap separado de tokens de runtime. Nunca compartir tokens administrativos con aplicaciones.
+- Identidad MS2 con permisos mínimos para registrar su servicio; identidad Traefik con permisos mínimos para consultar el catálogo.
+- API y UI de Consul no se publican al exterior. No se usa Consul KV para configuración de aplicaciones.
+- No se exige mTLS para todos los clientes ni rotación automatizada de secretos en esta etapa.
+- La red inicial se basa en `integration_ms2`, sujeta a verificar aislamiento, alcance y mínimo privilegio.
 
 ### 5.12 Liveness y readiness de MS2
 
 - `/health`: liveness. Indica si el proceso sigue funcionando.
-- `/ready`: readiness. Indica si la instancia terminó de inicializarse y está operativamente preparada para recibir solicitudes.
+- `/ready`: readiness local. HTTP 200 cuando MS2 completó inicialización local y está listo para recibir trabajo; HTTP 503 cuando no está listo, si el servidor HTTP puede responder.
+- La readiness es independiente de Consul. Se reutiliza el lifespan existente de FastAPI. No se prometen respuestas HTTP antes de aceptar conexiones ni después de dejar de aceptarlas.
 
 Consul y Traefik deben utilizar readiness para seleccionar instancias aptas.
 
-La saturación momentánea no debe marcar automáticamente una instancia como no saludable. Debe manejarse mediante admission control.
+La saturación del control de admisión no convierte a MS2 en no saludable ni cambia readiness; se mantiene el rechazo HTTP 503 por saturación.
 
-Cuando la capacidad disponible se agota, la instancia debe responder con el código de rechazo definido, por ejemplo `429` o `503`, según el contrato acordado.
-
-No modificar automáticamente el estado de salud de Consul por una saturación transitoria.
 
 ### 5.13 Fallos de MongoDB
 
@@ -461,6 +465,7 @@ No modificar automáticamente el estado de salud de Consul por una saturación t
 - Cada réplica MS2 tiene admission control propio.
 - Workers y MS2 escalan independientemente.
 - No definir un límite global arbitrario todavía.
+- Escalamiento automático queda fuera hasta contar con mediciones.
 - Medir la capacidad con k6 y Vegeta.
 - Definir límites globales posteriormente a partir de mediciones reales.
 
@@ -478,24 +483,53 @@ Después de persistir el resultado y marcar el documento como `completed`:
 ### 5.16 Retry manual
 
 - Operación explícita y autorizada.
+- Disponible solo por interfaz administrativa interna con transporte protegido; no exponer retry mediante Gateway ni Traefik público.
+- Distinguir falta de autenticación (`401`) de usuario autenticado sin autorización (`403`).
 - Reinicia `attempt_count` para el nuevo ciclo.
 - Conserva el historial de intentos anteriores.
 - Conserva el PDF original.
 - Genera un nuevo `processing_cycle_id`.
+- Persiste atómicamente el nuevo ciclo y el `processing_correlation_id` efectivo de la solicitud administrativa, sin cambiar `correlation_id`.
 - Debe evitar carreras con workers que todavía tengan reclamaciones anteriores.
+- Rechazar antes de mutar si no puede conservarse el historial completo dentro del esquema aprobado.
+- Solo es elegible un `failed` retryable con original presente/íntegro, cleanup no iniciado, sin ownership/lease vigente ni resultado anterior incierto. Leer/verificar original antes de una única actualización condicional que revalida estado, ciclo/versión, ownership, file_id y error; cambia a `pending`, inicia ciclo UUID, reinicia intentos, invalida ownership/fencing previo y persiste history y correlación efectiva administrativa. El update condicional es el punto de linealización; resolver respuesta Mongo ambigua por lectura antes de reintentar.
+- Repeticiones/concurrencia no inician otro ciclo. No truncar historial; si el historial completo no cabe bajo límite BSON con margen aprobado, rechazar antes de mutar. No inventar historia legacy ni introducir almacenamiento separado sin aprobación.
+- La ruta concreta, principal estático/permisos, 404/409/202 y DTO se detallan como candidatos en el plan de Etapa 6; no habilitar hasta demostrar transporte protegido.
 - Una solicitud de retry manual no autorizada debe responder `401 Unauthorized` o `403 Forbidden`, según corresponda, sin modificar el documento ni cambiar su estado.
 
 ### 5.17 Backups
 
-- Backups diarios.
-- Retención de siete copias.
-- Almacenamiento fuera del volumen principal de MongoDB.
-- Backup de metadata y archivos GridFS.
-- Restauración documentada.
-- Pruebas periódicas de restauración en entorno aislado.
-- Verificación de checksums, estados y referencias GridFS.
+- Backup diario mediante `mongodump` durante ventana coordinada sin escritores.
+- Conservar siete copias válidas fuera del volumen MongoDB, incluyendo metadata y GridFS.
+- Comprobar compatibilidad de herramientas con la versión Mongo. Usar identidad de backup mínima y separada; no exponer URI/secret en argumentos visibles ni logs.
+- Escribir a archivo temporal en destino configurable con ACL restrictiva; validar exit code, tamaño, lectura, SHA-256 y manifiesto antes de publicar atómicamente. Retener siete válidas; publicar la nueva antes de purgar antiguas. Ante error, conservar anteriores. Validar rutas y no seguir symlinks fuera del destino.
+- Restore documentado, aislado y verificable con identidad separada, target allowlisted y confirmación explícita; worker/maintenance deshabilitados. Comprobar índices, estados, checksum/tamaño, referencias, metadata/chunks y emitir informe antes de reanudar.
 
 Consideración técnica importante: MongoDB standalone no dispone de las mismas garantías de backup en caliente que un replica set con oplog. Documentar un procedimiento consistente de backup y restauración, coordinando la copia de metadata y GridFS. No afirmar garantías que la topología no proporciona.
+
+### 5.18 Correlación HTTP y de procesamiento
+
+El contrato normativo completo está en la sección 14.5. Se aplica a MS1, MS3 y MS2: `X-Correlation-ID`, validación de cardinalidad/sintaxis, OWS, UUIDv4 canónico de reemplazo, propagación única, contexto aislado por request/task y respuestas de aplicación correlacionadas.
+
+Los identificadores durables son distintos: `correlation_id` original e inmutable, `processing_correlation_id` del ciclo, `processing_cycle_id`, `document_id`, `worker_id` y fencing tokens. Primer ciclo usa la correlación original; retries automáticos y reclaims conservan ciclo y correlación; retry manual autorizado establece atómicamente el nuevo ciclo y la correlación administrativa efectiva. Históricos usan únicamente la derivación operativa definida en 9.3; no se inventa ni persiste correlación de recepción.
+
+Maintenance no crea correlaciones HTTP y distingue `maintenance_run_id` y `operation_id`.
+
+### 5.19 Maintenance y reconciliación
+
+- Maintenance es un proceso independiente dentro de la imagen de MS3, activado solo por perfil explícito y deshabilitado por defecto. No ofrece HTTP y no utiliza Consul, MS2 ni Traefik.
+- Cada proceso maintenance tiene cliente Mongo independiente. Inicialmente una réplica; esto no garantiza exclusión por sí solo.
+- Entry point/configuración diferenciados; validar lotes, intervalos y timeouts. Lifecycle: cargar config/logging, conectar y esperar readiness interna antes de loops; al cerrar, dejar de reclamar, concluir o abortar con seguridad la operación, liberar exclusividad y cerrar Mongo. Un fallo no durable debe quedar observable.
+- Reutilizar primitivas existentes de ownership, fencing, GridFS y conexión Mongo. No duplicar responsabilidades del worker ni introducir colecciones, broker, coordinación distribuida o mecanismos nuevos unilateralmente.
+- Para candidatos `uploading`, registrar identidad suficiente (`document_id`, checksum, owner/token, lease, `file_id`, metadata GridFS y resultado de integridad); nunca asociar por antigüedad/nombre. Online solo si se demuestra estabilidad del stream y que el owner anterior no puede añadir chunks; metadata final requiere prueba con la versión real de driver/GridFS. Si falta metadata inequívoca, conservar.
+- La reconciliación online se limita a casos cuya seguridad pueda demostrarse. Lease vencido no demuestra que cesó la escritura. Identidad exacta del artefacto, ausencia de referencias compartidas e integridad deben verificarse. Asociar un original exige atómicamente las cinco condiciones aprobadas para `uploading`. Conservar parciales y ambiguos si no puede demostrarse seguridad.
+- Parciales no se borran online por edad/lease solamente. Resultados ambiguos se reportan/quarantined para revisión sin inventar estado durable nuevo. No reasignar `file_id` ni asumir que una lectura puntual de referencias es lock.
+- Cleanup `completed`: seleccionar solo cleanup pendiente; revalidar documento, file_id, ciclo y marcador; comprobar inmutabilidad y ausencia de referencias compartidas; borrar ObjectId exacto; verificar ausencia en `fs.files` y `fs.chunks`; confirmar cleanup condicionalmente. Ambigüedad no confirma y se reobserva. No reextraer. Conservar originales `failed`.
+- Purga offline fail-closed: lock solo serializa operadores. Suspender admisión/schedulers/restart policies, drenar con timeout, aislar redes writer existentes/nuevas mediante allowlist efectiva, detener writers y recuperar Mongo de forma controlada en red offline dedicada. Probar conexión permitida del controlador/cliente offline y denegada desde redes writer; sesiones/currentOp son evidencia auxiliar. Ante gate fallido, solo lectura.
+- Mantener aislamiento durante reconcile y `mongodump`; revalidar identidad/referencias/integridad antes de cada acción. Un journal durable registra fase/acciones. Interrupción nunca reabre redes, reinicia writers ni repite delete automáticamente: repetir preflight, recovery y observación desde cero.
+- MongoDB permanece standalone. Separar identidades de administración, aplicación, backup, restore y testing; runtime normal no usa root. Provisionamiento no destructivo para volúmenes existentes y creación de identidades antes de habilitar maintenance.
+- Retry administrativo interno y autorizado, con transporte protegido; nunca exponerlo mediante Gateway/Traefik público. Distinguir 401/403, realizar transición atómica al ciclo nuevo, conservar historial y original y rechazar antes de mutar si el historial no cabe en el esquema aprobado.
+- Los detalles candidatos de implementación se mantienen como candidatos; ningún requisito aquí implica funcionalidad implementada.
 
 ---
 
@@ -525,6 +559,7 @@ graph TD
 
     subgraph "Operaciones durables"
         REC[Reconciliador<br/>cargas incompletas<br/>leases vencidos<br/>GridFS huérfanos]
+        MNT[Maintenance<br/>perfil explícito<br/>sin HTTP]
         BKP[Backup<br/>diario<br/>7 copias<br/>fuera del volumen principal]
     end
 
@@ -540,6 +575,7 @@ graph TD
     WRK -->|MongoDB<br/>db:27017| MON
     WRK -->|heartbeat/lease| MON
     REC -->|MongoDB + GridFS| MON
+    MNT -->|MongoDB + GridFS<br/>operaciones verificadas| MON
     BKP -->|volumen externo| MON
 
     CONS -.->|registro y checks| MS2
@@ -563,6 +599,7 @@ graph TD
 | MS3 | Valida PDF, almacena original en GridFS, registra documento y trabajo, activa `pending`, responde `202`, protege campos de estado | No extrae texto, no es worker, no coordina leases directamente |
 | MongoDB + GridFS | Fuente de verdad; almacena documentos, trabajos, checksums, intentos, leases, resultados; PDF originales en GridFS | No ejecuta lógica de aplicación, no es broker de mensajes |
 | `pdf-worker` | Reclama `pending`, actualiza a `processing`, llama a MS2, persiste resultado, finaliza `completed`/`failed`, reintenta, limpia PDF, heartbeat, fencing | No es backend HTTP, no coordina Saga formal, no usa Consul para jobs |
+| Maintenance | Operaciones internas acotadas de reconciliación, cleanup, backup/restore y retry administrativo según autorización | Proceso independiente en imagen MS3; perfil explícito off por defecto; sin HTTP, Consul, MS2 ni Traefik; no duplica worker |
 | MS2 | Extrae texto y páginas de PDF de forma stateless | No persiste, no gestiona estado de documento, no conoce leases |
 | Traefik público | Entrada externa a MS1; Docker provider | No descubre MS2 para workers, no usa Consul Catalog |
 | Traefik interno | Balanceo hacia MS2 mediante Consul Catalog | No expone MS2 públicamente |
@@ -580,7 +617,7 @@ Cada flujo indica el componente responsable y qué se persiste en MongoDB. Los f
 
 1. Cliente envía `POST /documents/` con `multipart/form-data` campo `file` a MS1 vía Traefik público.
 2. MS1 reenvía el multipart a MS3 (`POST /documents/`), propagando encabezados salvo hop-by-hop, `Host`, `Content-Length`.
-3. MS3 genera `correlation_id` (si el cliente no lo provee) y lo incluye en logs.
+3. MS1 valida o genera `X-Correlation-ID`; MS3 vuelve a validar solicitudes directas y conserva para este flujo la correlación efectiva establecida por MS1.
 4. MS3 valida MIME `application/pdf`, archivo no vacío y tamaño ≤ 5 MB.
 5. MS3 calcula SHA-256 de los bytes exactos.
 6. MS3 consulta `documents` por `checksum`.
@@ -593,7 +630,7 @@ Cada flujo indica el componente responsable y qué se persiste en MongoDB. Los f
 8. MS3 carga el PDF a GridFS y confirma la carga completa.
 9. MS3 asocia `file_id` de GridFS al documento y transiciona atómicamente a `pending` mediante una única actualización condicionada que verifica simultáneamente: `status=uploading`, `upload_owner_id` vigente, `upload_fencing_token` vigente, `upload_lease_until >= ahora` y ausencia de `file_id` (sección 5.4, paso 7).
 10. MS3 responde `202 Accepted` con `document_id`, `status`, `created_at`, `status_url` y header `Location` apuntando a `GET /documents/{id}`.
-11. Se persiste: documento en `documents` (estado `pending`), objeto GridFS con el PDF original, `correlation_id` en logs.
+11. Se persiste: documento en `documents` (estado `pending`), objeto GridFS con el PDF original, `correlation_id` y `processing_correlation_id` iniciales; en logs solo el hash efectivo.
 
 **Persistencia en MongoDB:** documento creado en `uploading`, luego `pending`; `file_id` de GridFS; checksum; intentos iniciales en 0.
 
@@ -798,9 +835,11 @@ Igual al Flujo 10, pero sin caída abrupta: el worker simplemente no renueva el 
 
 1. Consul no está disponible.
 2. MS3 puede continuar aceptando trabajos si MongoDB está sano (MS3→MongoDB por DNS Docker).
-3. El worker puede seguir procesando mientras tenga una ruta estable a Traefik interno o una dirección conocida de MS2; si no hay ruta, los trabajos permanecen en `pending` y no se marcan como fallidos por Consul.
+3. MS2 continúa arrancando localmente y reintenta registro/reconciliación sin bloquear su servicio. La caída de Consul o MS2 no impide aceptar durablemente PDFs si MongoDB funciona.
 4. Al recuperar Consul, el catálogo se repuebla y Traefik interno reconcila los backends de MS2.
-5. Los registros de servicios deben tener checks que detecten instancias muertas y evitar tráfico hacia ellas.
+5. No se asume que la caída de Consul elimine inmediatamente la última configuración válida de Traefik. Los health checks activos sobre `/ready` (inicialmente 10 s/2 s) excluyen backends obsoletos o inaccesibles.
+6. Si hay backends sanos conocidos, se permite continuidad cuando sea posible; sin backends disponibles, el resultado objetivo es HTTP 503. Se admiten 500/502/504 transitorios durante la detección.
+7. El fallback no se considera activado automáticamente ante cualquier error del router principal. El worker conserva la clasificación de errores y los reintentos acotados existentes; Traefik no añade middleware retry.
 
 **Persistencia:** MongoDB sigue aceptando escrituras; Consul no almacena jobs.
 
@@ -901,6 +940,8 @@ Estos campos **no existen** en el código inspeccionado y se proponen para cumpl
 | `heartbeat_at` | datetime | No | Último heartbeat recibido | Acuerdo 6 |
 | `fencing_token` | string / entero | No | Token de cada reclamación del trabajo | Acuerdo 6 |
 | `processing_cycle_id` | UUID | No | Identificador del ciclo de procesamiento | Acuerdo 6, Acuerdo 10 |
+| `correlation_id` | string | No en históricos; requerido en recepciones nuevas | Correlación efectiva original e inmutable de recepción | Contrato transversal |
+| `processing_correlation_id` | string | No en históricos; requerido por ciclo nuevo | Correlación efectiva del ciclo actual de procesamiento | Contrato transversal |
 | `attempt_count` | entero | No (default 0) | Número de intentos de extracción realizados | Acuerdo 4, Acuerdo 6 |
 | `next_retry_at` | datetime | No | Próxima fecha elegible para reintento | Acuerdo 4, Acuerdo 6 |
 | `last_attempt_at` | datetime | No | Fecha del último intento | Acuerdo 4 |
@@ -912,10 +953,14 @@ Estos campos **no existen** en el código inspeccionado y se proponen para cumpl
 
 ### 9.3 Separación de identificadores
 
+- `correlation_id`: correlación efectiva original e inmutable de la recepción durable.
+- `processing_correlation_id`: correlación efectiva que identifica el ciclo de procesamiento. En el primer ciclo equivale a `correlation_id`; retries automáticos y reclaims la conservan. Un retry manual autorizado persiste, atómicamente con el nuevo ciclo, la correlación efectiva de la solicitud administrativa.
 - `processing_cycle_id`: identifica un ciclo completo de procesamiento. Se conserva durante reintentos automáticos. Cambia en retry manual.
 - `fencing_token`: identifica cada adquisición o reclamación del trabajo. Cambia cada vez que un worker reclama o vuelve a reclamar. Toda escritura de resultado debe verificarlo.
 
 Nunca son equivalentes.
+
+Para documentos históricos sin correlaciones durables, el worker deriva de forma exclusivamente operativa `UUIDv5(NAMESPACE_URL, "pdf-processing:{document_id}:{processing_cycle_id}")`, usando las representaciones textuales canónicas. Si aún no existe ciclo, primero se asigna mediante el mecanismo existente de claim y luego se deriva. No se persiste una correlación de recepción ficticia. Un retry manual de histórico sigue el contrato general y sí persiste la correlación administrativa del ciclo nuevo.
 
 ### 9.4 Estados y flujo de datos
 
@@ -1247,9 +1292,59 @@ No asignar `400` a duplicados.
 
 ### 14.5 Trazabilidad
 
-- `correlation_id`: generado por MS1 o cliente, propagado a MS3, worker y MS2 en logs.
-- `processing_cycle_id`: UUID; se conserva durante reintentos automáticos y cambia en retry manual.
-- No registrar secretos ni contenido de los PDF.
+#### Contrato HTTP normativo
+
+- Header canónico: `X-Correlation-ID`.
+- El valor válido tiene entre 1 y 128 caracteres ASCII, con gramática `[A-Za-z0-9._:-]`.
+- Eliminar exclusivamente OWS exterior HTTP (`SP` y `HTAB`); preservar exactamente el resto del valor válido.
+- Ante header ausente, inválido o presente en múltiples instancias, generar UUIDv4 canónico. No registrar el valor descartado.
+- Emitir exactamente una instancia del header en forwarding y respuestas.
+- Contexto aislado por request/task mediante `ContextVar` o equivalente y limpiado incluso ante excepciones y cancelación.
+- MS1 establece la correlación efectiva en el borde y la conserva aunque MS3 devuelva otra. MS3 y MS2 vuelven a validar cuando reciben solicitudes directas.
+- Respuestas exitosas y errores generados por la aplicación incluyen el identificador efectivo. No se garantiza header en errores generados directamente por Traefik ni cuando la aplicación no está disponible.
+- El middleware MS2 debe cubrir también rechazos del control de admisión.
+- POST duplicado y GET responden con la correlación efectiva de la solicitud actual. No modifican identificadores persistidos. La recuperación de uploads conserva la correlación original.
+
+#### Identidades y durabilidad
+
+Mantener diferenciados `correlation_id` (recepción original, inmutable), `processing_correlation_id` (correlación efectiva del ciclo), `processing_cycle_id`, `document_id`, `worker_id` y fencing tokens.
+
+- El primer ciclo usa la correlación original.
+- Retries automáticos y reclaims conservan `processing_correlation_id` y `processing_cycle_id`.
+- Retry manual autorizado crea `processing_cycle_id` nuevo y persiste atómicamente como `processing_correlation_id` la correlación efectiva de la solicitud administrativa, sin sobrescribir `correlation_id`.
+- En históricos sin correlación durable, se deriva solo para operación `UUIDv5(NAMESPACE_URL, "pdf-processing:{document_id}:{processing_cycle_id}")`, con representaciones canónicas. Si falta el ciclo, asignarlo mediante el claim existente antes de derivar. No persistir una recepción ficticia.
+- Un retry manual de un histórico sigue el contrato común y persiste la correlación administrativa del nuevo ciclo.
+
+#### Logging
+
+- Campo común obligatorio cuando exista contexto: `correlation_id_hash`, SHA-256 del identificador efectivo codificado en UTF-8, hexadecimal minúsculo.
+- Para distinguir identificadores de recepción de los derivados exclusivamente para procesamiento legacy, los eventos pueden etiquetar el origen como `reception` o `legacy_processing`; el UUIDv5 legacy se representa como `processing_correlation_id`, nunca como `correlation_id`.
+- No registrar el identificador en claro, ni indirectamente en headers volcados, excepciones, debug o datos estructurados. Los valores descartados tampoco se registran.
+- El hash permite correlacionar eventos, pero no garantiza confidencialidad absoluta ante valores predecibles. No introducir HMAC ni gestión adicional de claves.
+- Mantener `document_id`, `processing_cycle_id`, `worker_id`, fencing tokens, `maintenance_run_id` y `operation_id` separados. Maintenance no fabrica correlaciones HTTP.
+- No registrar secretos ni contenido de PDF.
+
+#### Vectores compartidos de conformidad
+
+Aplican de forma idéntica en MS1, MS3 y MS2. En entradas inválidas/repetidas, el valor efectivo es un UUIDv4 canónico nuevo; nunca se registra ni propaga el valor descartado.
+
+| Entrada / condición | Resultado esperado |
+|---|---|
+| Header ausente | Generar UUIDv4; mismo efectivo en downstream y respuesta. |
+| `A` | Aceptar y preservar exactamente `A`. |
+| `aZ09._:-` | Aceptar y preservar exactamente. |
+| `0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef` (128 caracteres válidos) | Aceptar; límite 128 inclusivo. |
+| 129 caracteres `a` | Inválido; generar UUIDv4 y no registrar entrada. |
+| Cadena vacía o solo OWS | Generar UUIDv4. |
+| `  id-7<TAB>` | Eliminar solo OWS exterior SP/HTAB; aceptar `id-7`. |
+| `id 7` | Inválido por espacio interno; regenerar. |
+| `id,other` | Inválido; regenerar, incluido header repetido combinado por proxy. |
+| `señal`, CR/LF, NUL, controles o tab interno | Inválido; regenerar sin registrar bytes/valor raw. |
+| Dos instancias con cualquier casing | Descartar todas y generar UUIDv4; no first/last wins ni concatenación. |
+| Nombre `x-correlation-id` con valor válido | Aceptar el nombre case-insensitive; emitir `X-Correlation-ID`. |
+| Valor que parezca secreto | La gramática no permite detección semántica; no es credencial. Logging solo mediante hash. |
+
+**Vectores comunes de flujo:** (1) MS1 recibe ausente/válido/inválido/repetido y MS3 observa exactamente un valor efectivo. (2) MS1 éxito/error devuelve el valor efectivo del borde aunque upstream omita o responda otro. (3) MS3/MS2 directos validan y generan si procede; con valor válido lo preservan. (4) requests concurrentes no comparten contexto, que se limpia ante excepciones/cancelación. (5) POST duplicado y GET correlacionan la solicitud actual y no mutan valores durables. (6) recuperación upload conserva el original. (7) retries/reclaims conservan correlación efectiva y ciclo. (8) retry manual conserva el original y persiste atómicamente la correlación administrativa efectiva como `processing_correlation_id` del ciclo nuevo. (9) histórico conserva ausente `correlation_id` y deriva UUIDv5 operativo solo tras fijar el ciclo. (10) logs no exponen correlation IDs en claro, valores descartados, secretos ni PDF.
 
 ### 14.6 Health checks
 
@@ -1258,11 +1353,11 @@ No asignar `400` a duplicados.
 | MS1 | `/health` | Liveness | Proceso vivo |
 | MS3 | `/ready` | Readiness | MongoDB e índices disponibles |
 | MS2 | `/health` | Liveness | Proceso vivo |
-| MS2 | `/ready` | Readiness | Indica que la instancia terminó su inicialización y está operativamente preparada para recibir solicitudes |
+| MS2 | `/ready` | Readiness local | 200 tras inicialización local; 503 si aún no está lista, cuando el servidor pueda responder |
 
-La readiness de MS2 es distinta de liveness; la saturación momentánea se gestiona mediante admission control, no excluyendo la réplica del catálogo solo por saturación.
+La readiness de MS2 es local, independiente de Consul y distinta de liveness. La saturación no cambia readiness ni excluye la réplica del catálogo; el control de admisión conserva HTTP 503. Se reutiliza el lifespan existente de FastAPI y no se prometen respuestas HTTP antes de aceptar conexiones ni después de dejar de aceptarlas.
 
-Cuando la capacidad disponible se agota, la instancia debe responder con el código de rechazo definido, por ejemplo `429` o `503`, según el contrato acordado.
+Cuando la capacidad se agota, la instancia conserva el comportamiento HTTP 503 por saturación.
 
 No modificar automáticamente el estado de salud de Consul por una saturación transitoria.
 
@@ -1274,7 +1369,8 @@ No modificar automáticamente el estado de salud de Consul por una saturación t
 - MS1→MS3 y MS3→MongoDB mantienen DNS de Docker inicialmente.
 - El worker utiliza el endpoint estable de Traefik interno para MS2.
 - El worker no se registra como backend HTTP.
-- El registro es explícito; Docker Compose no registra automáticamente en Consul.
+- Cada réplica anuncia su IP individual alcanzable y puerto `8000`; no usar hostname compartido. La detección automática de dirección admite `MS2_ADVERTISE_ADDRESS` como override.
+- El registro/reconciliación es explícito; Docker Compose no registra automáticamente en Consul. No usar identidades administrativas en runtime.
 - Evitar registrar dos veces el mismo backend MS2 mediante distintos providers.
 
 ---
@@ -1282,13 +1378,13 @@ No modificar automáticamente el estado de salud de Consul por una saturación t
 ## 15. Logging y trazabilidad
 
 - Logs estructurados JSON por línea en MS1, MS3, MS2 y worker.
-- `correlation_id` propagado desde MS1 hasta MS2 pasando por MS3 y worker.
+- `correlation_id_hash` SHA-256 hexadecimal minúsculo de la correlación efectiva, según 14.5.
 - `processing_cycle_id` por ciclo de procesamiento.
 - Eventos relevantes: recepción, almacenamiento, procesamiento, reintentos, errores, finalización, apertura/cierre de Circuit Breaker, recuperación de leases, operaciones de reconciliación.
 - No registrar secretos ni contenido de los PDF.
 - Redacción de valores sensibles en logs (ya implementada en los tres servicios actuales).
 
-**Limitación de la auditoría:** la búsqueda estática en los `src` de los tres microservicios no encontró `correlation_id` ni `processing_cycle_id` implementados. Las pruebas existentes cubren formato JSON y redacción, pero no la propagación entre servicios.
+**Estado:** contrato aprobado; implementación y conformidad pendientes. La evidencia histórica de etapas 2–4 no acredita implementación de correlación.
 
 ---
 
@@ -1296,28 +1392,23 @@ No modificar automáticamente el estado de salud de Consul por una saturación t
 
 ### 16.1 Versión y alcance
 
-- No se encontró versión de Consul fijada en los repositorios. Debe elegirse una versión estable y concreta, no `latest`, y fijarse antes de implementar.
-- Una instancia de Consul con volumen persistente es suficiente para el entorno académico.
-- No es una configuración de alta disponibilidad; debe documentarse como tal.
-- Consul KV queda fuera de la primera implementación.
+- Versiones candidatas para la prueba de compatibilidad de la Unidad 5.1: `hashicorp/consul:2.1.0` y Traefik `v3.7.13`. No se afirma que su compatibilidad o soporte conjunto estén demostrados; deben verificarse experimentalmente antes de declararlas definitivas.
+- Consul se ejecutará con un servidor, `bootstrap_expect=1`, modo normal (no `-dev`) y volumen independiente para `/consul/data`. El nombre del nodo y el datacenter serán estables. No se implementará HA en esta etapa.
+- Consul KV no se utilizará para configuración de aplicaciones.
 
 ### 16.2 Puertos y redes
 
-- HTTP API: `8500/TCP` por defecto.
-- DNS: `8600/TCP+UDP` por defecto.
-- Tráfico interno entre contenedores; no exponer públicamente sin necesidad.
-- Red dedicada o compartida según se defina en la topología de Compose.
+- API HTTPS y DNS de Consul serán internos; no publicar la API ni UI al exterior.
+- La API HTTPS valida la CA. ACL habilitadas con política `deny` por defecto.
+- La red inicial se basa en `integration_ms2`, sujeta a verificar aislamiento, alcance y mínimo privilegio. No publicar puertos al host salvo necesidad justificada.
 
-### 16.3 Registro y health checks
+### 16.3 Registro, reconciliación y health checks
 
-- Registro explícito de réplicas MS2 mediante Consul Agent HTTP API al iniciar.
-- Cada réplica con ID único (basado en hostname/ID de contenedor), dirección y puerto alcanzables.
-- Health checks que distingan liveness y readiness.
-- No registrar como disponible una instancia que no pueda procesar solicitudes.
-- La baja ordenada complementa, no reemplaza, los checks de Consul.
-- Traefik interno usa `strictChecks` para aceptar solo instancias con estado adecuado (política a definir).
-- Desregistro explícito al apagarse ordenadamente.
-- Las caídas abruptas se detectan mediante health checks.
+- Cada réplica MS2 se registra independientemente mediante Consul Agent API con ID único y estable durante la vida del contenedor, nombre de servicio común, IP individual alcanzable y puerto real `8000`. Resolver automáticamente una IP adecuada a Docker; `MS2_ADVERTISE_ADDRESS` permite override. No usar un hostname compartido que impida distinguir réplicas.
+- Registro deshabilitado por defecto en standalone. Una tarea asíncrona no bloqueante por proceso usa una instancia reutilizada de `httpx.AsyncClient` (sin SDK Consul); HTTPX se declara dependencia runtime cuando corresponda. Timeouts finitos y backoff exponencial con jitter entre 1 y 30 s. Consul no bloquea el arranque local de MS2.
+- La tarea única por proceso reconcilia periódicamente ausencia o divergencia de registro, recupera tras caída/reinicio de Consul y evita registrar de nuevo instancias sanas o reiniciar continuamente sus checks.
+- En shutdown: marcar indisponibilidad local, cerrar admisión, detener reconciliación, intentar desregistro con timeout y cerrar el cliente. Desregistro best-effort; las terminaciones abruptas se resuelven con checks y eliminación posterior de registros críticos.
+- Valores iniciales, sujetos a verificación: `GET /ready`, intervalo 10 s, timeout 2 s, estado inicial `critical`, `DeregisterCriticalServiceAfter=5m`. Traefik usa `strictChecks` y solo selecciona instancias `passing`. No se garantizan tiempos exactos sin considerar los ciclos efectivos de Consul y Traefik.
 
 ### 16.4 Arranque degradado si Consul no está disponible
 
@@ -1325,17 +1416,16 @@ No modificar automáticamente el estado de salud de Consul por una saturación t
 - MS3 puede aceptar y almacenar documentos si MongoDB está disponible.
 - MS2 puede iniciar aunque no consiga registrarse.
 - Las instancias reintentan el registro.
-- El worker puede iniciar y reintentar la comunicación con Consul.
+- El worker puede iniciar independientemente y llama a MS2 por Traefik interno; no consume directamente Consul.
 - Traefik interno puede carecer de rutas actualizadas.
-- Los trabajos permanecen persistidos en MongoDB hasta que exista una ruta válida hacia MS2.
+- Sin ruta disponible, se aplican la clasificación y los reintentos acotados existentes; al agotarlos o vencer la ventana, el documento puede pasar a `failed`. No se promete permanencia indefinida en `pending`.
 - Consul no debe ser la fuente de verdad de los trabajos.
 
 ### 16.5 Integración con Traefik
 
-- Traefik `v3.7.13` es compatible con `providers.consulCatalog` (documentación oficial verificada).
-- Traefik público: Docker provider para MS1 (sin cambios).
-- Traefik interno: Consul Catalog para MS2, evitando duplicar el mismo backend en ambos providers.
-- `exposedByDefault=false` y constraints/tags para evitar exponer servicios no deseados.
+- Traefik `v3.7.13` es candidato; compatibilidad con `hashicorp/consul:2.1.0` y comportamiento de providers deben verificarse en la Unidad 5.1.
+- Traefik público conserva Docker provider para MS1. Traefik interno usa Consul Catalog y File provider; se elimina descubrimiento Docker de MS2 para evitar duplicados.
+- Restringir providers para no exponer servicios no autorizados.
 
 ---
 
@@ -1352,10 +1442,14 @@ No modificar automáticamente el estado de salud de Consul por una saturación t
 ### 17.2 Traefik interno
 
 - Imagen `traefik:v3.7.13`.
-- Propuesto: Consul Catalog provider para MS2.
+- Consul Catalog y File providers; eliminar Docker discovery de MS2.
 - Entry point `internal` en puerto 8080, sin puerto publicado al host.
-- Red `proxy_internal` interna de Docker.
-- Health check de `/health` hacia MS2 (actual: interval 10s, timeout 3s).
+- Router principal Consul Catalog prioridad 1000 y router fallback File provider prioridad 1. Ambos con regla `Host(\`traefik-internal\`) && Method(\`POST\`) && Path(\`/extract\`)` y el mismo entrypoint interno.
+- El fallback usa load balancer vacío para objetivo HTTP 503 cuando no hay router principal utilizable. El comportamiento entre providers debe verificarse experimentalmente; no se afirma que cualquier error del router principal active el fallback.
+- Conservar HTTP 404 para solicitudes que no cubre el contrato de extracción; no usar catch-all que convierta hosts, métodos o rutas incorrectos en 503.
+- Health check activo a `GET /ready` de MS2: valores iniciales 10 s de intervalo y 2 s timeout, sujetos a validación.
+- Sin middleware retry de Traefik. No se garantiza exclusión instantánea de backends obsoletos.
+- La compatibilidad y el comportamiento real del fallback entre providers se verifican en Unidad 5.1.
 - No duplicar MS2 si ya está definido por Consul Catalog.
 
 ---
@@ -1370,7 +1464,7 @@ No modificar automáticamente el estado de salud de Consul por una saturación t
 |----------|--------|-----------|-------|
 | traefik-public | `traefik:v3.7.13` | Entrada pública a MS1 | `proxy_public` |
 | traefik-internal | `traefik:v3.7.13` | Balanceo interno a MS2 | `proxy_internal` |
-| consul | versión estable por definir | Service Registry | red interna de Consul |
+| consul | `hashicorp/consul:2.1.0` candidato | Service Registry | `integration_ms2` inicialmente, sujeto a verificación |
 | db | `mongo:8.0` | MongoDB fuente de verdad | `db_net` |
 | crud-service (MS3) | build local | CRUD, GridFS, activación de trabajos | `app_net`, `proxy_internal`, `db_net` |
 | gateway-service (MS1) | build local | API Gateway | `proxy_public`, `app_net` |
@@ -1381,22 +1475,22 @@ No modificar automáticamente el estado de salud de Consul por una saturación t
 
 - `proxy_public`: Traefik público y MS1.
 - `app_net`: MS1 y MS3 (comunicación MS1→MS3 por DNS Docker).
-- `proxy_internal`: Traefik interno, MS3 (para acceder a MS2 si aplica), MS2, worker.
+- `proxy_internal`: Traefik interno, MS2 y worker; MS3 solo según acceso realmente requerido.
 - `db_net`: MS3 y MongoDB (interna).
-- Red de Consul: acceso a HTTP API y DNS para registro y descubrimiento.
+- Red inicial de Consul basada en `integration_ms2`; validar alcance y mínimo privilegio antes de adoptar.
 
 ### Volúmenes propuestos
 
 - `mongo_data`: datos de MongoDB.
-- Volumen persistente de Consul (estado del catálogo).
+- Volumen independiente y persistente montado en `/consul/data`.
 - Volumen de backups externo al volumen principal de MongoDB.
 
 ### Dependencias de arranque
 
 - `db` healthy antes de MS3.
 - `crud-service` healthy antes de MS1.
-- Consul disponible antes de que Traefik interno dependa de su catálogo (política de arranque degradado si Consul no está disponible).
-- MS2 no depende de Consul para arrancar; se registra tras iniciar.
+- No crear dependencias de startup que obliguen a MS2 a esperar Consul o Traefik.
+- MS2 inicia sin Consul; registro/reconciliación asíncronos.
 
 ### Puertos
 
@@ -1433,11 +1527,13 @@ No modificar automáticamente el estado de salud de Consul por una saturación t
 
 ### Política aprobada (Acuerdo 5)
 
-- Backups automáticos diarios.
-- Conservar las últimas 7 copias.
+- Backup diario mediante `mongodump` durante ventana coordinada sin escritores.
+- Conservar siete copias válidas; validar contenido, checksum y manifiesto.
+- Publicar de forma segura la copia nueva antes de purgar copias anteriores.
 - Almacenar backups fuera del volumen principal de MongoDB.
 - Backup de metadata y archivos GridFS.
 - Documentar restauración y exigir una prueba de restore.
+- Usar identidad de backup separada de administración, aplicación, restore y testing.
 
 ### Estado actual
 
@@ -1449,21 +1545,23 @@ No modificar automáticamente el estado de salud de Consul por una saturación t
 
 MongoDB standalone no dispone de las mismas garantías de backup en caliente que un replica set con oplog. Documentar un procedimiento consistente de backup y restauración, coordinando la copia de metadata y GridFS. No afirmar garantías que la topología no proporciona.
 
-### Propuesta operativa
+### Procedimiento operativo acordado
 
-- Backup diario de MongoDB y metadata de GridFS.
-- Copia almacenada en volumen o ubicación externa al host de MongoDB.
-- Prueba de restauración periódica en entorno aislado.
-- Verificación de integridad de documentos, checksums, estados y referencias de GridFS tras restauración.
+- Maintenance ejecuta backup diario coordinado con escritores detenidos/aislados y `mongodump`; no se asume consistencia de backup en caliente para MongoDB standalone.
+- La copia incluye metadata y GridFS, manifiesto y checksums; queda fuera del volumen de datos MongoDB.
+- Solo después de validar y publicar una copia nueva de manera segura se purgan copias antiguas, manteniendo siete copias válidas.
+- Restore se prueba de forma aislada y verificable con identidades de restore separadas; verificar documentos, checksums, estados y referencias/chunks GridFS.
 
 ---
 
 ## 22. Seguridad
 
-- No se encontró configuración de ACL, TLS ni tokens para Consul en los acuerdos ni en el código.
-- Acuerdo 9 establece que se definirán posteriormente ACL, TLS y tokens mínimos.
-- No exponer el puerto de administración de Consul públicamente.
-- No almacenar secretos en Consul KV en la primera etapa.
+- Consul usa API interna HTTPS con validación de CA y ACL habilitadas con política `deny` por defecto.
+- Token administrativo/bootstrap separado de identidades de runtime. MS2 recibe solo privilegios de registro y Traefik solo privilegios de consulta de catálogo; no compartir tokens administrativos con aplicaciones.
+- No publicar API ni UI de Consul al exterior. No usar Consul KV para configuración de aplicaciones.
+- No exigir mTLS obligatorio para todos los clientes ni rotación automatizada de secretos en esta etapa.
+- La red inicial `integration_ms2` queda sujeta a validación de aislamiento, alcance y privilegios mínimos.
+- Los secretos permanecen externos a Git. `.env.example` solo contiene referencias/configuración documentada, nunca secretos reales.
 - Los credentials de MongoDB se inyectan por variables de entorno; no se versionan.
 - Los logs no deben registrar secretos ni contenido de PDF (ya implementada redacción en los servicios actuales).
 
@@ -1501,8 +1599,8 @@ La matriz detallada A01-A28 fue aprobada en el Acuerdo 10 y recuperada de los in
 | A07 | 3 | Duplicado en estados pending/processing/completed/failed → `200 OK` con documento existente | P0 | Integración |
 | A08 | 3 | PDFs diferentes y solicitudes concurrentes del mismo PDF | P0 | Integración |
 | A09 | 5 | Carga interrumpida → reconciliación de `uploading` (4 escenarios base: completed/pending/processing/failed devuelven 200; uploading con archivo completo se reconcilia; uploading con archivo parcial se limpia; reserva uploading sin archivo recuperable se completa atómicamente). **Escenarios adicionales de exclusividad y recuperación concurrente:** (1) Dos solicitudes concurrentes intentan adquirir una reserva `uploading`: solo una gana. (2) Una segunda solicitud intenta adquirir una reserva con lease vigente: no puede reemplazar al propietario. (3) Una carga prolongada renueva correctamente su lease mediante actualización condicionada a `upload_owner_id` y `upload_fencing_token` vigentes. (4) Un propietario que perdió su lease no puede renovarlo (actualización afecta 0 documentos). (5) Un propietario que perdió su lease no puede asociar `file_id` (fencing token antiguo rechaza la escritura). (6) El reconciliador no interviene sobre una carga activa (lease vigente). (7) El reconciliador puede recuperar una carga abandonada cuyo lease venció, verificando atómicamente el vencimiento en la adquisición. (8) La limpieza de archivos GridFS no elimina archivos pertenecientes a una carga activa. **(9) Un propietario cuyo lease venció no puede asociar `file_id`, aunque todavía conserve el mismo fencing token, porque la condición atómica `upload_lease_until >= ahora` falla aunque ningún otro propietario haya adquirido la reserva.** **(10) Una carga GridFS en curso se detiene (el propietario aborta al fallar su actualización atómica o al vencer el lease) antes de que sus archivos sean considerados seguros para limpieza por el reconciliador.** | P0 | Resiliencia |
-| A10 | 5 | Resultado persistido + fallo borrado GridFS → limpieza reintentada sin reextraer | P1 | Integración |
-| A11 | 5 | Backup y restauración de MongoDB | P0 | Recuperación |
+| A10 | 5, 6 | Cleanup de `completed` comprueba ausencia de metadata/chunks, sin reextraer; `failed` conserva original; operaciones parciales/ambiguas se preservan | P1 | Integración |
+| A11 | 5, 6 | Backup coordinado con `mongodump`, siete copias válidas, manifiesto/checksum/publicación segura; restore aislado verificable; purga offline fail-closed | P0 | Recuperación |
 | A12 | 6 | Dos workers compiten por mismo trabajo → un solo claim | P0 | Concurrencia |
 | A13 | 6 | Worker antiguo intenta escribir tras perder lease → rechazado por fencing | P0 | Resiliencia |
 | A14 | 6 | Vencimiento de lease y heartbeat; recuperación por claim atómico directo sin transición a `pending` | P0 | Resiliencia |
@@ -1512,11 +1610,11 @@ La matriz detallada A01-A28 fue aprobada en el Acuerdo 10 y recuperada de los in
 | A18 | 4, 8 | Circuito OPEN con jobs pendientes → no llamadas, no consume intentos | P0 | Integración |
 | A19 | 8 | CLOSED → OPEN → HALF-OPEN → CLOSED | P0 | Integración |
 | A20 | 8 | Prueba HALF-OPEN fallida → reabre circuito local | P1 | Resiliencia |
-| A21 | 9 | Registro de 1 y N réplicas MS2 en Consul | P0 | Integración |
-| A22 | 9 | Baja ordenada y caída abrupta de instancia MS2 | P0 | Resiliencia |
-| A23 | 9 | Traefik público Docker + Traefik interno Consul Catalog, sin duplicados | P0 | Aceptación E2E |
-| A24 | 9, 5 | Consul caído, MongoDB sano → POST durable no se pierde | P0 | Resiliencia |
-| A25 | Logging | `correlation_id` entre servicios y `processing_cycle_id` | P1 | Integración |
+| A21 | 9 | Registro de una y múltiples réplicas MS2 con identidad individual, IP/puerto alcanzables, reconciliación tras caída de Consul, arranque sin Consul y shutdown ordenado | P0 | Integración |
+| A22 | 9 | Registro individual, shutdown ordenado y terminación abrupta MS2; comprobar exclusión de instancias `warning`/`critical` y recuperación de registros | P0 | Resiliencia |
+| A23 | 9 | Traefik público Docker + interno Consul Catalog/File sin servicios duplicados; balanceo entre réplicas, routers contractual/fallback, 503 sin backend y 404 para solicitudes fuera del contrato | P0 | Aceptación E2E |
+| A24 | 9, 5 | Consul caído con backends conocidos sanos o muertos; exclusión de backends obsoletos, recuperación de catálogo/registro y aceptación durable con MongoDB sano | P0 | Resiliencia |
+| A25 | Logging | Conformidad de `X-Correlation-ID`, correlaciones durables por ciclo y `correlation_id_hash` sin IDs en claro | P1 | Integración |
 | A26 | Logging | Logs JSON sin información sensible, eventos de retry/lease/breaker | P1 | Integración |
 | A27 | No funcional | Carga progresiva y medición de rendimiento | P1 | Carga |
 | A28 | 5, 6, 7 | Reinicios de MS1, MS2, MS3 y workers → trabajos recuperables | P0 | Recuperación |
@@ -1546,7 +1644,8 @@ La matriz detallada A01-A28 fue aprobada en el Acuerdo 10 y recuperada de los in
 4. **Circuit Breaker local no coordina entre workers:** un worker OPEN no impide que otros llamen a MS2.
 5. **Consul de una sola instancia:** punto único de falla en el entorno académico.
 6. **Sin backups ni write concern definido:** el volumen Docker no es suficiente para durabilidad ante pérdida de host.
-7. **Readiness de MS2 no definida:** `/health` actual es solo liveness; se requiere `/ready`.
+7. **Readiness de MS2 aún no implementada:** `/health` actual es liveness; Etapa 5 incorpora `/ready` local y su validación.
+8. **Redes fijas en etiquetas de Traefik:** las etiquetas Docker actuales fijan nombres ligados al proyecto oficial `pdf-async-processing`; con un proyecto Compose alternativo se observó HTTP 504. Un override temporal de etiquetas resolvió el smoke test. La arquitectura debe resolver los nombres efectivos de red manteniendo aislamiento; sigue pendiente.
 
 ### Decisiones realmente pendientes (detalles de implementación)
 
@@ -1556,10 +1655,10 @@ Pueden permanecer pendientes únicamente detalles que requieran verificación o 
 
 | # | Tema | Motivo | Alternativas | Recomendación | Etapa | Bloquea |
 |---|------|--------|--------------|---------------|-------|---------|
-| 1 | Versión exacta de Consul | No se fijó en los repositorios; debe verificarse compatibilidad | Cualquier versión estable | Fijar versión estable y concreta, no `latest` | Etapa 5 | Sí |
-| 2 | Herramienta concreta de backup | No se encontró en el código ni acuerdos | `mongodump`, snapshots, herramienta externa | Elegir durante la implementación | Etapa 6 | No |
-| 3 | Configuración detallada de TLS y ACL | Pendiente de definición en Acuerdo 9 | ACL con tokens, TLS mutuo, sin ACL (académico) | ACL habilitadas, tokens mínimos, TLS, sin exponer API admin | Etapa 6 | No |
-| 4 | Parámetros de health checks | Intervalos, timeouts, umbrales no definidos | Valores actuales de Compose o ajustados | Definir durante implementación de Consul/Traefik | Etapa 5 | No |
+| 1 | Compatibilidad experimental de versiones | Compatibilidad conjunta validada en laboratorio aislado | Consul `2.1.0`, Traefik `v3.7.13` | Adoptadas según evidencia de Unidad 5.1 | Etapa 5 | No |
+| 2 | Comportamiento fallback entre providers | Fallback y respuestas contractuales validados según evidencia de Etapa 5 | Consul Catalog + File | Validado; sin catch-all ni retry middleware | Etapa 5 | No |
+| 3 | Topología de red Consul y mínimo privilegio | TLS, ACL y topología probados en laboratorio/infraestructura reportados | Topología oficial y alternativa aislada | Validada para escenarios reportados | Etapa 5 | No |
+| 4 | Resolución y aislamiento de redes para proyectos Compose alternativos | Redes/volúmenes y descubrimiento Docker probados en dos proyectos async-processing simultáneos | Compose deriva recursos del proyecto efectivo; provider restringido por scope y proyecto | Validado según evidencia de cierre; enrutamiento público end-to-end y almacenamiento aislado concurrente se reservan para aceptación Etapa 7 | Etapa 5 | No |
 | 5 | Capacidad global definitiva de workers y MS2 | No se define límite global todavía | Límite global o solo límites locales | Medir con k6/Vegeta y definir después | Etapa 7 | No |
 | 6 | Métricas y SLO | Deben definirse después de pruebas de carga | SLO de latencia, throughput, errores | Definir tras mediciones reales | Etapa 7 | No |
 | 7 | `fencing_token` como contador monotónico | La versión actual define un identificador por reclamación; un contador monotónico es una alternativa técnica compatible | UUID por reclamación vs contador monotónico por documento | Mantener criterio aprobado; si se adopta contador monotónico, documentar como precisión técnica compatible | Etapa 3 | No |
@@ -1631,17 +1730,23 @@ Pueden permanecer pendientes únicamente detalles que requieran verificación o 
 - Recuperación de trabajos.
 
 ### Etapa 5 — Descubrimiento y balanceo
-- Consul.
-- Registro y desregistro MS2.
-- Readiness y liveness.
-- Traefik interno con Consul Catalog.
+
+1. **5.1 — Verificación aislada:** probar compatibilidad Consul–Traefik, ACL, HTTPS y comportamiento de providers. Candidatas `hashicorp/consul:2.1.0` y Traefik `v3.7.13`; no declararlas compatibles antes de evidencia.
+2. **5.2 — Readiness local de MS2:** endpoint y ciclo de vida conforme a 5.12.
+3. **5.3 — Configuración y cliente Consul MS2:** identidad individual, resolución IP, override, HTTPX reutilizado y registro standalone deshabilitado.
+4. **5.4 — Infraestructura Consul persistente y segura:** servidor único, modo normal, identidad estable, volumen, HTTPS/CA, ACL y tokens mínimos.
+5. **5.5 — Registro y desregistro MS2:** asincrónico, no bloqueante y lifecycle ordenado.
+6. **5.6 — Reconciliación automática:** detectar y corregir registros ausentes/divergentes; recuperar reinicios.
+7. **5.7 — Traefik Consul Catalog:** retirar Docker discovery de MS2 y evitar duplicados.
+8. **5.8 — Fallback y health checks activos:** validar routers contractuales, fallback y exclusión de backends.
+9. **5.9 — Escalamiento y aceptación:** balanceo, resiliencia y criterios A21–A24; no aprobar sin evidencia.
+10. **5.10 — Documentación y cierre de Etapa 5.**
+
+**Unidad coordinada transversal de B:** implementación del contrato de correlación en MS2, vinculada a 6.3; no renumera las unidades precedentes.
 
 ### Etapa 6 — Recuperación y mantenimiento
-- Reconciliadores.
-- Limpieza GridFS.
-- Backups.
-- Restauración.
-- Seguridad y observabilidad.
+
+La secuencia oficial detallada, dependencias, subunidades, responsables, criterios de aceptación y gates de Etapa 6 están en `docs/PLAN_DESARROLLO_PARALELO.md`, §§15.1–15.6. En particular, 6.1 y 6.11 pueden avanzar en paralelo; 6.11→6.12 debe preceder la integración/prueba con identidades Mongo de 6.6 y las unidades dependientes; los demás flujos conservan el orden especificado allí. Documentar una unidad no implica que esté implementada ni aceptada.
 
 ### Etapa 7 — Pruebas de aceptación
 - Ejecutar matriz A01-A28.
@@ -1667,7 +1772,9 @@ No modificar este orden sin justificar una dependencia técnica real.
 | HALF-OPEN | Estado del Circuit Breaker que permite una prueba limitada de recuperación. |
 | `processing_cycle_id` | UUID que identifica un ciclo de procesamiento; se conserva en reintentos automáticos. |
 | `fencing_token` | Identificador de cada reclamación del trabajo; cambia al reclamar o volver a reclamar. |
-| `correlation_id` | Identificador propagado entre servicios para trazar una solicitud end-to-end. |
+| `correlation_id` | Correlación efectiva original e inmutable de la recepción durable. |
+| `processing_correlation_id` | Correlación efectiva durable del ciclo de procesamiento actual. |
+| `correlation_id_hash` | SHA-256 hexadecimal minúsculo de la correlación efectiva para correlacionar logs sin registrar el ID en claro. |
 | `checksum_unique` | Índice único de MongoDB sobre el campo `checksum` para deduplicación. |
 | `next_retry_at` | Fecha y hora en que un documento puede ser reintentado. |
 | `attempt_count` | Contador de intentos de extracción realizados para un documento. |
@@ -1724,41 +1831,27 @@ Antes de finalizar, se verificó:
 42. **Que A09 incluya escenario explícito: propietario con lease vencido no puede asociar `file_id` aunque conserve fencing token, por fallo de condición `upload_lease_until >= ahora` (escenario 9).**
 43. **Que A09 incluya escenario explícito: carga GridFS en curso se detiene antes de que sus archivos sean considerados seguros para limpieza (escenario 10).**
 44. **Que los flujos 1 y 3, secciones 10.2, 10.3 y 13 reflejen la operación atómica final con sus 5 condiciones, la interrupción de escritura GridFS ante pérdida de propiedad, y la limpieza condicionada a cesación confirmada.**
+45. **Etapa 5:** Consul `2.1.0` y Traefik `v3.7.13` quedan validados conjuntamente en el laboratorio aislado de Unidad 5.1.
+46. **Etapa 5:** Consul usa un servidor normal, `bootstrap_expect=1`, nodo/datacenter estables y volumen independiente `/consul/data`; no HA ni KV para configuración de aplicaciones.
+47. **Etapa 5:** API HTTPS con validación CA, ACL `deny` por defecto, tokens administrativos separados y runtime de mínimo privilegio; API/UI internas, sin mTLS obligatorio general ni rotación automatizada.
+48. **Etapa 5:** MS2 registra cada instancia individual con IP alcanzable, puerto 8000 e identidad estable; standalone deshabilitado, reconciliación no bloqueante, cliente HTTPX reutilizado, timeout finito y backoff con jitter 1–30 s.
+49. **Etapa 5:** `/ready` responde 200/503 según inicialización, independiente de Consul y saturación; la saturación conserva HTTP 503 y no afecta checks.
+50. **Etapa 5:** Consul check `GET /ready` con parámetros iniciales 10 s/2 s, inicialmente critical y deregistro a 5 minutos; Traefik strictChecks solo passing, sin garantía de tiempos exactos.
+51. **Etapa 5:** routers Consul Catalog/File comparten regla y entrypoint, prioridad 1000/1 y fallback vacío; fallback validado según evidencia comunicada, sin catch-all ni retry middleware; rutas ajenas al contrato conservan 404.
+52. **Etapa 5:** la caída de Consul no elimina necesariamente configuración Traefik vigente; checks activos excluyen backends obsoletos, objetivo 503 sin backends, 500/502/504 transitorios permitidos y reintentos del worker conservados.
+53. **Etapa 5:** escalamiento independiente worker/MS2, dos documentos simultáneos por worker y admisión por instancia; sin límite global/autoscaling sin mediciones.
+54. **Etapa 5:** ambos Compose usan redes project-scoped, mantienen segmentación y no fijan `container_name`; etiquetas Docker seleccionan nombres interpolados del proyecto. Los providers Docker también filtran por `com.docker.compose.project` y conservan `proxy.scope`. Consul Catalog permanece sin cambios. Validación real aislada aprobada según §29; enrutamiento público end-to-end y almacenamiento aislado concurrente se reservan para Etapa 7.
+55. **Etapa 5:** A21–A24 se validan con las evidencias de instancia/lifecycle, warning/critical, balanceo/providers, fallos/recovery, arranque sin Consul, fallback 503, preservación 404 y recepción durable comunicadas para esta etapa. Esto no aprueba A01–A28 globalmente.
 
 ---
 
-## 29. Informe final de la tarea
+## 29. Estado de implementación
 
-1. **Archivo modificado:** `ARQUITECTURA_TECNICA.md` (único archivo modificado).
-2. **Versión anterior:** 1.5. **Nueva versión:** 1.6.
-3. **Correcciones realizadas (v1.6):**
-
-   - **Sección 5.4, paso 7 (Operación atómica final de asociación y transición):** ahora exige **simultáneamente** en una única actualización condicionada: `status=uploading`, `upload_owner_id` vigente, `upload_fencing_token` vigente, `upload_lease_until >= ahora` y ausencia de `file_id`. Incluye filtro de referencia y explicación de la doble protección (fencing token contra propietario anterior tras nueva adquisición; lease vigente contra escritura tras vencimiento sin nueva adquisición).
-   - **Sección 5.4, paso 7 (Comportamiento ante actualización fallida):** si la actualización afecta 0 documentos, la solicitud **debe detener inmediatamente cualquier escritura pendiente a GridFS, cerrar o abortar la carga**, no puede asociar `file_id` ni pasar a `pending`; sus archivos GridFS quedan como posibles huérfanos para limpieza segura posterior.
-   - **Sección 5.4, paso 6 (Comprobación anticipada):** se mantiene como verificación opcional de optimización, pero se aclara que **no sustituye** la actualización atómica final.
-   - **Sección 5.4, paso 10 / Sección 10.3 (Limpieza GridFS):** ahora exige confirmar **simultáneamente** tres condiciones: (1) no hay carga activa con lease válido, (2) la operación de carga ha cesado (lease vencido sin renovaciones u propietario abortó tras fallo atómico), (3) no hay escritura GridFS en curso. La limpieza es idempotente; no se permite que un propietario antiguo siga escribiendo mientras el reconciliador limpia. No se introduce coordinación nueva.
-   - **Flujo 1 (Paso 9):** referencia explícita a la operación atómica final con sus 5 condiciones.
-   - **Flujo 3 (Pasos 6-8):** asociación de `file_id` mediante operación atómica final; limpieza solo tras confirmar cesación de escritura GridFS; reserva sin archivo recuperable con reverificación atómica.
-   - **Sección 10.2:** alineada con 5.4 paso 7 y 10; asociación atómica final y limpieza condicionada a cesación confirmada.
-   - **Sección 10.3:** requisitos completos de limpieza (tres condiciones simultáneas, idempotencia, cesación de escritura previa, sin coordinación nueva).
-   - **Sección 13:** tres viñetas añadidas: distinción activa/abandonada, operación atómica final con 5 condiciones, limpieza con cesación confirmada.
-   - **Matriz A09:** ampliada con 2 escenarios nuevos (9 y 10): propietario con lease vencido no puede asociar `file_id` aunque conserve fencing token (condición `upload_lease_until >= ahora` falla); carga GridFS en curso se detiene antes de que sus archivos sean seguros para limpieza.
-   - **Sección 28 (Control de consistencia):** agregadas verificaciones 38-44 cubriendo: operación atómica final con 5 condiciones, interrupción de escritura GridFS ante pérdida de propiedad, doble protección (fencing + lease), limpieza con cesación confirmada, A09 escenarios 9 y 10, coherencia flujos/secciones.
-
-4. **Contradicciones eliminadas (v1.6):**
-
-   - Operación final de asociación de `file_id` sin verificar todas las condiciones simultáneamente: corregido exigiendo 5 condiciones en una única actualización atómica.
-   - Pérdida de propiedad sin interrumpir escritura GridFS: corregido exigiendo detención inmediata y aborto de carga.
-   - Doble protección no documentada: corregido explicando fencing token (propietario anterior) y lease vigente (vencimiento sin nueva adquisición).
-   - Limpieza GridFS sin exigir cesación confirmada de escritura: corregido exigiendo tres condiciones simultáneas incluyendo cesación de escritura.
-   - A09 sin escenarios explícitos para lease vencido sin nuevo propietario y detención de escritura GridFS: corregido añadiendo escenarios 9 y 10.
-
-5. **Decisiones nuevas pendientes (no son nuevas decisiones de arquitectura, solo detalles de implementación):**
-
-   - `fencing_token` como contador monotónico por documento: alternativa técnica compatible con el objetivo de fencing, no una nueva decisión de arquitectura. Si se adopta, documentar como precisión técnica.
-   - Versión exacta de Consul, herramienta de backup, TLS/ACL detallado, parámetros de health checks, capacidad global definitiva, métricas y SLO.
-   - Duración e intervalo de renovación del lease de carga (`upload_lease_until`): definir durante implementación Etapa 1; no inventar valor como aprobado.
-
-6. **Resultado de la validación:** se comprobaron expresamente las **44 verificaciones** de la sección 28. Todas las verificaciones pasan: (1-37 heredadas de v1.5, confirmadas vigentes) + (38-44 nuevas de v1.6). Específicamente verificado: operación atómica final con 5 condiciones simultáneas, interrupción de escritura GridFS ante pérdida de propiedad, doble protección (fencing token contra propietario anterior + lease vigente contra vencimiento sin nueva adquisición), limpieza GridFS con cesación confirmada de escritura, A09 escenarios 9 y 10 (lease vencido sin nuevo propietario bloquea asociación; detención de escritura GridFS antes de limpieza), coherencia flujos 1/3, secciones 10.2/10.3/13, parámetros temporales pendientes, sin modificaciones a acuerdos/transiciones/códigos HTTP/colecciones/transacciones aprobadas.
-
-7. **Confirmación explícita:** no se modificó código fuente, ni archivos de configuración, ni Dockerfiles, ni Docker Compose, ni archivos `.env`/`.env.example`. Se actualizó únicamente el documento `ARQUITECTURA_TECNICA.md` a la versión 1.6.
+- Las etapas 2, 3 y 4 constan como integradas y validadas en la evidencia histórica; no se repitieron suites durante esta actualización.
+- Etapa 5: unidades 5.1–5.9 y A21–A24 validadas según la evidencia consolidada; 5.10 cerrada documentalmente. No queda bloqueo obligatorio de Etapa 5. Se corrigieron nombres project-scoped y el descubrimiento de providers Docker por proyecto, con validación real simultánea en dos proyectos.
+- Evidencia comunicada: laboratorio aislado `stage5-compatibility`, 20 passed (17 integración real y 3 unitarias) en 1062.51 s; Consul 2.1.0 y Traefik 3.7.13. MS2: 167 passed en PowerShell. Infraestructura: 169 passed, 8 skipped y 5 deselected en PowerShell; regresión anterior en WSL: 177 passed, 5 deselected. No se repitieron pruebas durante esta consolidación.
+- Evidencia de aislamiento Compose: 176 passed, 8 skipped y 5 deselected; siete pruebas estáticas aprobadas; ambos Compose renderizados para dos proyectos alternativos con redes/volúmenes independientes; dos proyectos async-processing activos con redes independientes; 10/10 HTTP 200 por proyecto; proyecto A sin MS2 con 5/5 HTTP 500 y proyecto B operativo con 5/5 HTTP 200; restricciones de ambos proxies públicos verificadas mediante configuración efectiva.
+- También se comunicaron validaciones reales de TLS, ACL, registro/reconciliación, descubrimiento dinámico, balanceo/fallback, escalado 0→3, recuperación/tolerancia a fallos, identidad estable e IP actualizada, rechazo de identidades obsoletas y eliminación automática de registros críticos confirmados; disponibilidad con Consul detenido y una réplica saludable; y ausencia de reintentos Traefik.
+- A21–A24 se consideran aprobados según la evidencia comunicada. Esto no implica aceptación global A01–A28 ni cierre de otras etapas.
+- La validación real de redes y aislamiento del descubrimiento entre proyectos se considera aprobada según la evidencia anterior. El enrutamiento público end-to-end completo y el almacenamiento aislado concurrente se verificarán en la aceptación global de Etapa 7; no se afirman ejecutados. Maintenance de Etapa 6 y el contrato de correlación permanecen fuera del cierre de Etapa 5.
+- La aceptación requiere pruebas y evidencia de las unidades correspondientes; este documento no constituye evidencia de ejecución.

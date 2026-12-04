@@ -12,58 +12,200 @@
 # Este archivo NO depende de los Compose individuales de cada repositorio.
 # Traefik público e interno son infraestructura exclusiva de este Compose.
 # =============================================================================
+name: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}
 
 services:
   traefik-public:
-    image: traefik:v3.7.13
+    image: traefik:v3.7.16
     restart: unless-stopped
     command:
       - "--providers.docker=true"
+      - "--providers.docker.endpoint=tcp://docker-socket-proxy:2375"
       - "--providers.docker.exposedbydefault=false"
-      - "--providers.docker.constraints=Label(`proxy.scope`,`public`)"
-      - "--entrypoints.web.address=:80"
+      - "--providers.docker.constraints=Label(`proxy.scope`,`public`) && Label(`com.docker.compose.project`,`${COMPOSE_PROJECT_NAME:-pdfinfraestructure}`)"
+      - "--entrypoints.web.address=:8080"
       - "--api=false"
     ports:
-      - "127.0.0.1:${TRAEFIK_PUBLIC_HOST_PORT:-8080}:80"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - "127.0.0.1:${TRAEFIK_PUBLIC_HOST_PORT:-8080}:8080"
+    user: "65532:65532"
     networks:
       - proxy_public
+      - docker_api
+    depends_on:
+      docker-socket-proxy:
+        condition: service_started
+
+  # Docker API allowlist for Traefik discovery. The proxy alone sees the
+  # daemon socket; GET-only API access excludes container control/exec/mutation.
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.0
+    restart: unless-stopped
+    user: "99:99"
+    group_add:
+      - "106"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - >-
+        sed -e 's|$${BIND_CONFIG}|:2375|'
+        -e '/server-state-file/d'
+        /usr/local/etc/haproxy/haproxy.cfg.template
+        > /tmp/haproxy.cfg &&
+        exec haproxy -W -db -p /tmp/haproxy.pid -f /tmp/haproxy.cfg
+    environment:
+      AUTH: "0"
+      BUILD: "0"
+      COMMIT: "0"
+      CONFIGS: "0"
+      CONTAINERS: "1"
+      DISTRIBUTION: "0"
+      EVENTS: "1"
+      EXEC: "0"
+      GRPC: "0"
+      IMAGES: "0"
+      INFO: "1"
+      NETWORKS: "1"
+      NODES: "0"
+      PING: "1"
+      PLUGINS: "0"
+      POST: "0"
+      SECRETS: "0"
+      SERVICES: "0"
+      SESSION: "0"
+      SWARM: "0"
+      SYSTEM: "0"
+      TASKS: "0"
+      VERSION: "1"
+      VOLUMES: "0"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+      - /run:rw,noexec,nosuid,size=4m
+      - /var/lib/haproxy:rw,noexec,nosuid,size=4m
+    volumes:
+      - ${DOCKER_SOCKET_HOST:-/var/run/docker.sock}:/var/run/docker.sock:ro
+    networks:
+      - docker_api
 
   traefik-internal:
-    image: traefik:v3.7.13
+    image: traefik:v3.7.16
     restart: unless-stopped
     command:
-      - "--providers.docker=true"
-      - "--providers.docker.exposedbydefault=false"
-      - "--providers.docker.constraints=Label(`proxy.scope`,`internal`)"
+      - "--providers.consulcatalog=true"
+      - "--providers.consulcatalog.endpoint.address=consul:8501"
+      - "--providers.consulcatalog.endpoint.scheme=https"
+      - "--providers.consulcatalog.endpoint.tls.ca=/consul/tls/ca.pem"
+      - "--providers.consulcatalog.endpoint.tls.insecureskipverify=false"
+      - "--providers.consulcatalog.exposedbydefault=false"
+      - "--providers.consulcatalog.strictchecks=passing"
+      - "--providers.consulcatalog.defaultRule=Host(`traefik-internal`) && Method(`POST`) && Path(`/extract`)"
+      - "--providers.file.filename=/etc/traefik/dynamic/internal-fallback.yml"
       - "--entrypoints.internal.address=:8080"
       - "--api=false"
+    environment:
+      # Empty is deny-by-default during the isolated first-run bootstrap phase.
+      CONSUL_HTTP_TOKEN: ${CONSUL_TRAEFIK_TOKEN:-}
+    user: "65532:65532"
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ${CONSUL_TLS_HOST_DIR}/ca.pem:/consul/tls/ca.pem:ro
+      - ./traefik/internal-fallback.yml:/etc/traefik/dynamic/internal-fallback.yml:ro
     networks:
       - proxy_internal
+      - integration_ms2
 
   # ---------------------------------------------------------------------------
-  # 1. MongoDB — única persistencia; aislado en db_net (solo MS3)
+  # Consul — catálogo interno; sin publicación de API ni dependencia de arranque
+  # ---------------------------------------------------------------------------
+  consul:
+    # 2.1.1 fixes Consul ACL/JWK/Go advisories; UBI avoids vulnerable Brotli
+    # pulled into the Alpine image through curl and not used by Consul itself.
+    image: hashicorp/consul:2.1.1-ubi
+    restart: unless-stopped
+    group_add:
+      - "${CONSUL_TLS_GID:-1000}"
+    command: ["agent", "-config-file=/consul/config/server.hcl"]
+    volumes:
+      - consul_data:/consul/data
+      - ./consul/server.hcl:/consul/config/server.hcl:ro
+      - ${CONSUL_TLS_HOST_DIR}/ca.pem:/consul/tls/ca.pem:ro
+      - ${CONSUL_TLS_HOST_DIR}/consul.pem:/consul/tls/consul.pem:ro
+      - ${CONSUL_TLS_HOST_DIR}/consul-key.pem:/consul/tls/consul-key.pem:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          leader="$$(curl --fail --silent --show-error --cacert
+          /consul/tls/ca.pem --max-time 4
+          https://consul:8501/v1/status/leader)" &&
+          [ -n "$$leader" ] && [ "$$leader" != '""' ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - integration_ms2
+
+  # One-shot local ACL bootstrap/provisioning. It runs only via `compose run`
+  # after the isolated Consul service is healthy; never part of normal runtime.
+  consul-setup:
+    image: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}-crud-service
+    build:
+      context: ../pdfcrudservice
+      dockerfile: Dockerfile
+    profiles: ["setup"]
+    user: "${LOCAL_SETUP_UID:-1000}:${LOCAL_SETUP_GID:-1000}"
+    group_add:
+      - "${CONSUL_TLS_GID:-1000}"
+    working_dir: /app
+    entrypoint: ["uv", "run", "--no-sync", "python", "-m", "scripts.local_setup"]
+    command: ["provision-consul"]
+    environment:
+      PYTHONPATH: /opt/setup
+      CONSUL_SETUP_URL: https://consul:8501
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}
+    volumes:
+      - .:/opt/setup
+    depends_on:
+      consul:
+        condition: service_healthy
+    networks:
+      - integration_ms2
+
+  # ---------------------------------------------------------------------------
+  # 1. MongoDB — única persistencia; aislado en db_net (MS3 + worker)
   # ---------------------------------------------------------------------------
   db:
     image: mongo:8.0
-    container_name: integracion_mongo_db
     restart: unless-stopped
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME}
       MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD}
+      MONGO_INITDB_DATABASE: admin
+      PROVISION_MONGO_ROLE_MATRIX_JSON: ${PROVISION_MONGO_ROLE_MATRIX_JSON:?Provide the approved least-privilege role matrix}
+      PROVISION_MONGO_CONFIG_JSON: ${PROVISION_MONGO_CONFIG_JSON:?Provide the disposable Mongo namespace config}
+      PROVISION_MONGO_PASSWORDS_JSON: ${PROVISION_MONGO_PASSWORDS_JSON:?Provide disposable Mongo identity secrets}
     volumes:
       - mongo_data:/data/db
+      - ./tests/mongo_restore_b5/init-provisioned-roles.js:/docker-entrypoint-initdb.d/10-integrated-roles.js:ro
+      - ./scripts/provision_mongo_users.js:/fixture/provision_mongo_users.js:ro
     healthcheck:
-      test: ["CMD-SHELL", "mongosh --eval 'db.runCommand(\"ping\").ok' --quiet"]
+      test:
+        - CMD-SHELL
+        - >-
+          mongosh --quiet --eval 'const admin=db.getSiblingDB("admin");
+          if (!admin.auth(process.env.MONGO_INITDB_ROOT_USERNAME,
+          process.env.MONGO_INITDB_ROOT_PASSWORD)) quit(1);
+          quit(admin.runCommand({ping: 1}).ok ? 0 : 1)'
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 30s
     networks:
       - db_net
+      - mongo_control
     deploy:
       resources:
         limits:
@@ -88,6 +230,14 @@ services:
       # Admisión por réplica (Factor 8): misma cuota que en los benchmarks
       # de una instancia. Con 5 réplicas la capacidad agregada es 5 × 2 = 10.
       MAX_ADMITTED_EXTRACTIONS: ${MAX_ADMITTED_EXTRACTIONS:-2}
+      # Consul es opcional para preservar el arranque degradado de MS2.
+      CONSUL_ENABLED: ${CONSUL_ENABLED:-true}
+      CONSUL_URL: ${CONSUL_URL_DOCKER:-https://consul:8501}
+      CONSUL_TOKEN: ${CONSUL_MS2_TOKEN:-}
+      CONSUL_CA_FILE: /consul/tls/ca.pem
+      CONSUL_TIMEOUT_SECONDS: ${CONSUL_TIMEOUT_SECONDS:-5}
+    volumes:
+      - ${CONSUL_TLS_HOST_DIR}/ca.pem:/consul/tls/ca.pem:ro
     # Misma cuota por réplica usada en los benchmarks de una instancia
     # (pdfextractext/docker-compose.yml). El límite es por contenedor.
     deploy:
@@ -105,26 +255,21 @@ services:
       start_period: 10s
     networks:
       - proxy_internal
-    labels:
-      - "traefik.enable=true"
-      - "proxy.scope=internal"
-      - "traefik.docker.network=proxy_internal"
-      - "traefik.http.routers.ms2-internal.rule=PathPrefix(`/`)"
-      - "traefik.http.routers.ms2-internal.entrypoints=internal"
-      - "traefik.http.routers.ms2-internal.service=ms2"
-      - "traefik.http.services.ms2.loadbalancer.server.port=8000"
-      - "traefik.http.services.ms2.loadbalancer.healthcheck.path=/health"
-      - "traefik.http.services.ms2.loadbalancer.healthcheck.interval=10s"
-      - "traefik.http.services.ms2.loadbalancer.healthcheck.timeout=3s"
+      - integration_ms2
 
   # ---------------------------------------------------------------------------
   # 3. MS3 — orquestador del flujo síncrono
   # ---------------------------------------------------------------------------
   crud-service:
+    image: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}-crud-service
     build:
       context: ../pdfcrudservice
       dockerfile: Dockerfile
     restart: unless-stopped
+    entrypoint: ["uv", "run", "--no-sync", "python", "/opt/pdfinfra_mongo_probe.py", "supervise"]
+    command: ["uv", "run", "--no-sync", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    volumes:
+      - ./scripts/mongo_network_probe.py:/opt/pdfinfra_mongo_probe.py:ro
     depends_on:
       # Espera a MongoDB sano antes de arrancar (el lifespan de MS3
       # falla el startup si la BD no responde).
@@ -134,6 +279,7 @@ services:
       # --- MongoDB (usuarios independientes de aplicación y testing) ---
       MONGO_URL: "${MONGO_URL_DOCKER:?Defina MONGO_URL_DOCKER en el archivo .env}"
       MONGO_TEST_URL: "${MONGO_TEST_URL_DOCKER:?Defina MONGO_TEST_URL_DOCKER en el archivo .env}"
+      MONGO_INSPECTOR_URL: "${MONGO_INSPECTOR_URL_DOCKER:?Defina MONGO_INSPECTOR_URL_DOCKER en el archivo .env}"
       MONGO_DB_DEV: ${MONGO_DB_DEV:-pdf_database_dev}
       MONGO_COLLECTION: ${MONGO_COLLECTION:-processed_pdfs}
       # --- Propiedad de carga de MS3 (opcionales; defaults en Settings) ---
@@ -169,6 +315,121 @@ services:
           memory: 128M
 
   # ---------------------------------------------------------------------------
+  # MS3 worker — durable async processing; shared least-privilege application
+  # identity and database, with the Mongo census probe supervised in-process.
+  # ---------------------------------------------------------------------------
+  worker:
+    image: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}-crud-service
+    build:
+      context: ../pdfcrudservice
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    entrypoint: ["uv", "run", "--no-sync", "python", "/opt/pdfinfra_mongo_probe.py", "supervise"]
+    command: ["uv", "run", "--no-sync", "python", "-m", "src.worker"]
+    volumes:
+      - ./scripts/mongo_network_probe.py:/opt/pdfinfra_mongo_probe.py:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      MONGO_URL: "${MONGO_WORKER_URL_DOCKER:?Defina MONGO_WORKER_URL_DOCKER en el archivo .env}"
+      MONGO_INSPECTOR_URL: "${MONGO_INSPECTOR_URL_DOCKER:?Defina MONGO_INSPECTOR_URL_DOCKER en el archivo .env}"
+      MONGO_DB_DEV: ${MONGO_DB_DEV:-pdf_database_dev}
+      MONGO_COLLECTION: ${MONGO_COLLECTION:-processed_pdfs}
+      EXTRACT_SERVICE_URL: ${EXTRACT_SERVICE_URL_DOCKER:-http://traefik-internal:8080}
+      PDF_WORKER_ENABLED: "true"
+      PDF_WORKER_MS2_TIMEOUT_SECONDS: ${PDF_WORKER_MS2_TIMEOUT_SECONDS:-40}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    networks:
+      - db_net
+      - proxy_internal
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 512M
+        reservations:
+          cpus: '0.25'
+          memory: 128M
+
+  # ---------------------------------------------------------------------------
+  # MS3 maintenance online — opt-in, Mongo-only, no HTTP/worker integrations
+  # ---------------------------------------------------------------------------
+  maintenance:
+    image: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}-crud-service
+    build:
+      context: ../pdfcrudservice
+      dockerfile: Dockerfile
+    profiles: ["maintenance"]
+    entrypoint: ["uv", "run", "--no-sync", "python", "/opt/pdfinfra_mongo_probe.py", "supervise"]
+    volumes:
+      - ./scripts/mongo_network_probe.py:/opt/pdfinfra_mongo_probe.py:ro
+    command: ["uv", "run", "--no-sync", "python", "-m", "src.maintenance.entrypoint"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      MONGO_URL: "${MONGO_URL_DOCKER:?Defina MONGO_URL_DOCKER en el archivo .env}"
+      MONGO_INSPECTOR_URL: "${MONGO_INSPECTOR_URL_DOCKER:?Defina MONGO_INSPECTOR_URL_DOCKER en el archivo .env}"
+      MONGO_DB_DEV: ${MONGO_DB_DEV:-pdf_database_dev}
+      MONGO_COLLECTION: ${MONGO_COLLECTION:-processed_pdfs}
+      MAINTENANCE_ENABLED: ${MAINTENANCE_ENABLED:-false}
+      MAINTENANCE_BATCH_SIZE: ${MAINTENANCE_BATCH_SIZE:-100}
+      MAINTENANCE_POLL_INTERVAL_SECONDS: ${MAINTENANCE_POLL_INTERVAL_SECONDS:-60}
+      MAINTENANCE_OPERATION_TIMEOUT_SECONDS: ${MAINTENANCE_OPERATION_TIMEOUT_SECONDS:-30}
+    networks:
+      - db_net
+
+  # ---------------------------------------------------------------------------
+  # Mongo isolation administration — opt-in probes without Docker socket/ports.
+  controller:
+    image: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}-crud-service
+    build:
+      context: ../pdfcrudservice
+      dockerfile: Dockerfile
+    profiles: ["controller"]
+    command: ["sleep", "infinity"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      MONGO_URL: "${MONGO_URL_DOCKER:?Defina MONGO_URL_DOCKER en el archivo .env}"
+      MONGO_INSPECTOR_URL: "${MONGO_INSPECTOR_URL_DOCKER:?Defina MONGO_INSPECTOR_URL_DOCKER en el archivo .env}"
+    volumes:
+      - ./scripts/mongo_network_probe.py:/opt/pdfinfra_mongo_probe.py:ro
+    networks:
+      - mongo_control
+
+  offline:
+    image: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}-crud-service
+    build:
+      context: ../pdfcrudservice
+      dockerfile: Dockerfile
+    profiles: ["offline"]
+    command: ["sleep", "infinity"]
+    environment:
+      MONGO_URL: "${MONGO_URL_DOCKER:?Defina MONGO_URL_DOCKER en el archivo .env}"
+      MONGO_INSPECTOR_URL: "${MONGO_INSPECTOR_URL_DOCKER:?Defina MONGO_INSPECTOR_URL_DOCKER en el archivo .env}"
+    volumes:
+      - ./scripts/mongo_network_probe.py:/opt/pdfinfra_mongo_probe.py:ro
+    networks:
+      - mongo_offline
+
+  external:
+    image: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}-crud-service
+    build:
+      context: ../pdfcrudservice
+      dockerfile: Dockerfile
+    profiles: ["offline"]
+    command: ["sleep", "infinity"]
+    environment:
+      MONGO_URL: "${MONGO_URL_DOCKER:?Defina MONGO_URL_DOCKER en el archivo .env}"
+      MONGO_INSPECTOR_URL: "${MONGO_INSPECTOR_URL_DOCKER:?Defina MONGO_INSPECTOR_URL_DOCKER en el archivo .env}"
+    volumes:
+      - ./scripts/mongo_network_probe.py:/opt/pdfinfra_mongo_probe.py:ro
+    networks:
+      - mongo_external
+
   # 4. MS1 — único servicio de aplicación alcanzable desde Traefik público
   # ---------------------------------------------------------------------------
   gateway-service:
@@ -199,8 +460,8 @@ services:
     labels:
       - "traefik.enable=true"
       - "proxy.scope=public"
-      - "traefik.docker.network=proxy_public"
-      - "traefik.http.routers.ms1-public.rule=PathPrefix(`/`)"
+      - "traefik.docker.network=${COMPOSE_PROJECT_NAME:-pdfinfraestructure}_proxy_public"
+      - "traefik.http.routers.ms1-public.rule=PathPrefix(`/`) && !PathPrefix(`/admin`)"
       - "traefik.http.routers.ms1-public.entrypoints=web"
       - "traefik.http.routers.ms1-public.service=ms1"
       - "traefik.http.services.ms1.loadbalancer.server.port=8000"
@@ -217,18 +478,29 @@ services:
 # Redes: cada proxy y servicio solo comparte las redes necesarias para su flujo.
 # -----------------------------------------------------------------------------
 networks:
+  docker_api:
+    driver: bridge
+    internal: true
   proxy_public:
-    name: proxy_public
     driver: bridge
   app_net:
-    name: app_net
     driver: bridge
   proxy_internal:
-    name: proxy_internal
+    driver: bridge
+    internal: true
+  integration_ms2:
     driver: bridge
     internal: true
   db_net:
-    name: db_net
+    driver: bridge
+    internal: true
+  mongo_control:
+    driver: bridge
+    internal: true
+  mongo_offline:
+    driver: bridge
+    internal: true
+  mongo_external:
     driver: bridge
     internal: true
 
@@ -237,4 +509,6 @@ networks:
 # -----------------------------------------------------------------------------
 volumes:
   mongo_data:
-    name: pdfinfraestructure_mongo_data
+    name: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}_mongo_data
+  consul_data:
+    name: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}_consul_data

@@ -1,0 +1,318 @@
+[
+  {
+    "at": "2026-12-04T19:56:03.322699+00:00",
+    "host": {
+      "cpu_percent": null,
+      "memory_total_bytes": 3724189696,
+      "memory_available_bytes": 1315868672,
+      "memory_used_bytes": 2408321024
+    },
+    "queue": {},
+    "containers": [
+      {
+        "name": "stage7b1-a27-20261204-traefik-public-1",
+        "cpu_percent": 2.32,
+        "memory_bytes": 60964208
+      },
+      {
+        "name": "stage7b1-a27-20261204-docker-socket-proxy-1",
+        "cpu_percent": 0.08,
+        "memory_bytes": 5631901
+      },
+      {
+        "name": "stage7b1-a27-20261204-gateway-service-1",
+        "cpu_percent": 0.27,
+        "memory_bytes": 60597207
+      },
+      {
+        "name": "stage7b1-a27-20261204-crud-service-1",
+        "cpu_percent": 0.39,
+        "memory_bytes": 242535628
+      },
+      {
+        "name": "stage7b1-a27-20261204-worker-1",
+        "cpu_percent": 0.13,
+        "memory_bytes": 113665638
+      },
+      {
+        "name": "stage7b1-a27-20261204-db-1",
+        "cpu_percent": 0.72,
+        "memory_bytes": 117964800
+      },
+      {
+        "name": "stage7b1-a27-20261204-traefik-internal-1",
+        "cpu_percent": 0.0,
+        "memory_bytes": 26099056
+      },
+      {
+        "name": "stage7b1-a27-20261204-extract-service-1",
+        "cpu_percent": 0.24,
+        "memory_bytes": 163472998
+      },
+      {
+        "name": "stage7b1-a27-20261204-extract-service-2",
+        "cpu_percent": 0.22,
+        "memory_bytes": 161375846
+      },
+      {
+        "name": "stage7b1-a27-20261204-consul-1",
+        "cpu_percent": 1.02,
+        "memory_bytes": 78328627
+      }
+    ]
+  },
+  {
+    "at": "2026-12-04T19:56:08.812612+00:00",
+    "host": {
+      "cpu_percent": 14.12,
+      "memory_total_bytes": 3724189696,
+      "memory_available_bytes": 1412382720,
+      "memory_used_bytes": 2311806976
+    },
+    "queue": {
+      "pending": 4
+    },
+    "containers": [
+      {
+        "name": "stage7b1-a27-20261204-traefik-public-1",
+        "cpu_percent": 0.37,
+        "memory_bytes": 60723036
+      },
+      {
+        "name": "stage7b1-a27-20261204-docker-socket-proxy-1",
+        "cpu_percent": 0.17,
+        "memory_bytes": 5631901
+      },
+      {
+        "name": "stage7b1-a27-20261204-gateway-service-1",
+        "cpu_percent": 1.7,
+        "memory_bytes": 60628664
+      },
+      {
+        "name": "stage7b1-a27-20261204-crud-service-1",
+        "cpu_percent": 3.05,
+        "memory_bytes": 242745344
+      },
+      {
+        "name": "stage7b1-a27-20261204-worker-1",
+        "cpu_percent": 2.66,
+        "memory_bytes": 114504499
+      },
+      {
+        "name": "stage7b1-a27-20261204-db-1",
+        "cpu_percent": 5.53,
+        "memory_bytes": 117964800
+      },
+      {
+        "name": "stage7b1-a27-20261204-traefik-internal-1",
+        "cpu_percent": 0.22,
+        "memory_bytes": 25847398
+      },
+      {
+        "name": "stage7b1-a27-20261204-extract-service-1",
+        "cpu_percent": 7.02,
+        "memory_bytes": 163997286
+      },
+      {
+        "name": "stage7b1-a27-20261204-extract-service-2",
+        "cpu_percent": 0.16,
+        "memory_bytes": 161375846
+      },
+      {
+        "name": "stage7b1-a27-20261204-consul-1",
+        "cpu_percent": 7.0,
+        "memory_bytes": 77342965
+      }
+    ]
+  },
+  {
+    "at": "2026-12-04T19:56:14.363365+00:00",
+    "host": {
+      "cpu_percent": 26.06,
+      "memory_total_bytes": 3724189696,
+      "memory_available_bytes": 1530671104,
+      "memory_used_bytes": 2193518592
+    },
+    "queue": {
+      "completed": 11,
+      "pending": 4,
+      "processing": 2
+    },
+    "containers": [
+      {
+        "name": "stage7b1-a27-20261204-traefik-public-1",
+        "cpu_percent": 0.28,
+        "memory_bytes": 60702064
+      },
+      {
+        "name": "stage7b1-a27-20261204-docker-socket-proxy-1",
+        "cpu_percent": 0.04,
+        "memory_bytes": 5509218
+      },
+      {
+        "name": "stage7b1-a27-20261204-gateway-service-1",
+        "cpu_percent": 2.21,
+        "memory_bytes": 61152952
+      },
+      {
+        "name": "stage7b1-a27-20261204-crud-service-1",
+        "cpu_percent": 3.45,
+        "memory_bytes": 243374489
+      },
+      {
+        "name": "stage7b1-a27-20261204-worker-1",
+        "cpu_percent": 0.14,
+        "memory_bytes": 113770496
+      },
+      {
+        "name": "stage7b1-a27-20261204-db-1",
+        "cpu_percent": 2.54,
+        "memory_bytes": 117964800
+      },
+      {
+        "name": "stage7b1-a27-20261204-traefik-internal-1",
+        "cpu_percent": 0.09,
+        "memory_bytes": 25889341
+      },
+      {
+        "name": "stage7b1-a27-20261204-extract-service-2",
+        "cpu_percent": 0.22,
+        "memory_bytes": 161375846
+      },
+      {
+        "name": "stage7b1-a27-20261204-consul-1",
+        "cpu_percent": 0.73,
+        "memory_bytes": 77311508
+      }
+    ]
+  },
+  {
+    "at": "2026-12-04T19:56:20.826073+00:00",
+    "host": {
+      "cpu_percent": 27.61,
+      "memory_total_bytes": 3724189696,
+      "memory_available_bytes": 1491734528,
+      "memory_used_bytes": 2232455168
+    },
+    "queue": {
+      "completed": 26,
+      "pending": 3
+    },
+    "containers": [
+      {
+        "name": "stage7b1-a27-20261204-traefik-public-1",
+        "cpu_percent": 6.55,
+        "memory_bytes": 64235765
+      },
+      {
+        "name": "stage7b1-a27-20261204-docker-socket-proxy-1",
+        "cpu_percent": 2.54,
+        "memory_bytes": 6201278
+      },
+      {
+        "name": "stage7b1-a27-20261204-gateway-service-1",
+        "cpu_percent": 2.49,
+        "memory_bytes": 61173923
+      },
+      {
+        "name": "stage7b1-a27-20261204-crud-service-1",
+        "cpu_percent": 3.57,
+        "memory_bytes": 243269632
+      },
+      {
+        "name": "stage7b1-a27-20261204-worker-1",
+        "cpu_percent": 9.86,
+        "memory_bytes": 113560780
+      },
+      {
+        "name": "stage7b1-a27-20261204-db-1",
+        "cpu_percent": 8.31,
+        "memory_bytes": 118279372
+      },
+      {
+        "name": "stage7b1-a27-20261204-traefik-internal-1",
+        "cpu_percent": 0.7,
+        "memory_bytes": 25847398
+      },
+      {
+        "name": "stage7b1-a27-20261204-extract-service-1",
+        "cpu_percent": 35.69,
+        "memory_bytes": 168820736
+      },
+      {
+        "name": "stage7b1-a27-20261204-extract-service-2",
+        "cpu_percent": 2.51,
+        "memory_bytes": 161480704
+      },
+      {
+        "name": "stage7b1-a27-20261204-consul-1",
+        "cpu_percent": 3.6,
+        "memory_bytes": 77332480
+      }
+    ]
+  },
+  {
+    "at": "2026-12-04T19:56:26.997023+00:00",
+    "host": {
+      "cpu_percent": 33.91,
+      "memory_total_bytes": 3724189696,
+      "memory_available_bytes": 1330044928,
+      "memory_used_bytes": 2394144768
+    },
+    "queue": {
+      "completed": 40
+    },
+    "containers": [
+      {
+        "name": "stage7b1-a27-20261204-traefik-public-1",
+        "cpu_percent": 0.13,
+        "memory_bytes": 58384711
+      },
+      {
+        "name": "stage7b1-a27-20261204-docker-socket-proxy-1",
+        "cpu_percent": 0.13,
+        "memory_bytes": 5357174
+      },
+      {
+        "name": "stage7b1-a27-20261204-gateway-service-1",
+        "cpu_percent": 0.26,
+        "memory_bytes": 58625884
+      },
+      {
+        "name": "stage7b1-a27-20261204-crud-service-1",
+        "cpu_percent": 54.36,
+        "memory_bytes": 246729932
+      },
+      {
+        "name": "stage7b1-a27-20261204-worker-1",
+        "cpu_percent": 1.01,
+        "memory_bytes": 114085068
+      },
+      {
+        "name": "stage7b1-a27-20261204-db-1",
+        "cpu_percent": 1.63,
+        "memory_bytes": 99971235
+      },
+      {
+        "name": "stage7b1-a27-20261204-traefik-internal-1",
+        "cpu_percent": 0.0,
+        "memory_bytes": 25039994
+      },
+      {
+        "name": "stage7b1-a27-20261204-extract-service-1",
+        "cpu_percent": 0.78,
+        "memory_bytes": 166304153
+      },
+      {
+        "name": "stage7b1-a27-20261204-extract-service-2",
+        "cpu_percent": 38.74,
+        "memory_bytes": 171337318
+      },
+      {
+        "name": "stage7b1-a27-20261204-consul-1",
+        "cpu_percent": 3.12,
+        "memory_bytes": 71544340
+      }
+    ]
+  }
+]

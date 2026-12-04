@@ -1,0 +1,125 @@
+services:
+  mongo:
+    image: mongo:8.0.38
+    restart: "no"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${STAGE6_BOOTSTRAP_USERNAME:-root}
+      MONGO_INITDB_ROOT_PASSWORD: ${STAGE6_BOOTSTRAP_PASSWORD:-${LAB_ROOT_PASSWORD:-}}
+      LAB_WRITER_PASSWORD: ${LAB_WRITER_PASSWORD:-}
+      LAB_OFFLINE_PASSWORD: ${LAB_OFFLINE_PASSWORD:-}
+      LAB_BACKUP_PASSWORD: ${LAB_BACKUP_PASSWORD:-}
+      PROVISION_MONGO_ROLE_MATRIX_JSON: ${PROVISION_MONGO_ROLE_MATRIX_JSON:-}
+      PROVISION_MONGO_CONFIG_JSON: ${PROVISION_MONGO_CONFIG_JSON:-}
+      PROVISION_MONGO_PASSWORDS_JSON: ${PROVISION_MONGO_PASSWORDS_JSON:-}
+    volumes:
+      - ./init.js:/docker-entrypoint-initdb.d/10-lab-users.js:ro
+      - ../mongo_restore_b5/init-provisioned-roles.js:/docker-entrypoint-initdb.d/10-b5-provision.js:ro
+      - ../../scripts/provision_mongo_users.js:/fixture/provision_mongo_users.js:ro
+      - mongo_data:/data/db
+    networks:
+      - writers
+      - control
+    healthcheck:
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - "const admin = db.getSiblingDB('admin'); if (!admin.auth(process.env.MONGO_INITDB_ROOT_USERNAME, process.env.MONGO_INITDB_ROOT_PASSWORD)) quit(1); quit(admin.runCommand({ping: 1}).ok ? 0 : 1)"
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    labels:
+      com.pdfinfra.mongo-isolation-lab: "true"
+      com.pdfinfra.stage6-b5: "true"
+
+  writer:
+    build: .
+    restart: unless-stopped
+    environment:
+      MONGO_URI: ${STAGE6_OFFLINE_URI:-mongodb://writer:${LAB_WRITER_PASSWORD:-}@mongo:27017/isolation_lab?authSource=isolation_lab&directConnection=true}
+      PYTHONUNBUFFERED: "1"
+    command: ["python", "/lab/probe.py", "serve"]
+    volumes:
+      - ./probe.py:/lab/probe.py:ro
+    networks:
+      - writers
+    labels:
+      com.pdfinfra.mongo-isolation-lab: "true"
+      com.pdfinfra.stage6-b5: "true"
+
+  restart_probe:
+    build: .
+    restart: unless-stopped
+    environment:
+      MONGO_URI: ${STAGE6_OFFLINE_URI:-mongodb://writer:${LAB_WRITER_PASSWORD:-}@mongo:27017/isolation_lab?authSource=isolation_lab&directConnection=true}
+      PYTHONUNBUFFERED: "1"
+    command: ["python", "/lab/probe.py", "serve"]
+    volumes:
+      - ./probe.py:/lab/probe.py:ro
+    networks:
+      - writers
+    labels:
+      com.pdfinfra.mongo-isolation-lab: "true"
+      com.pdfinfra.stage6-b5: "true"
+
+  external:
+    build: .
+    restart: "no"
+    environment:
+      MONGO_URI: ${STAGE6_OFFLINE_URI:-mongodb://writer:${LAB_WRITER_PASSWORD:-}@mongo:27017/isolation_lab?authSource=isolation_lab&directConnection=true}
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./probe.py:/lab/probe.py:ro
+    networks:
+      - external
+    labels:
+      com.pdfinfra.mongo-isolation-lab: "true"
+      com.pdfinfra.stage6-b5: "true"
+
+  controller:
+    build: .
+    profiles: ["controller"]
+    restart: "no"
+    environment:
+      MONGO_URI: ${STAGE6_INSPECTOR_URI:-mongodb://root:${LAB_ROOT_PASSWORD:-}@mongo:27017/admin?authSource=admin&directConnection=true}
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./probe.py:/lab/probe.py:ro
+    networks:
+      - control
+    labels:
+      com.pdfinfra.mongo-isolation-lab: "true"
+      com.pdfinfra.stage6-b5: "true"
+
+  offline:
+    build:
+      context: .
+      dockerfile: Dockerfile.backup
+    profiles: ["offline"]
+    restart: "no"
+    environment:
+      MONGO_URI: ${STAGE6_BACKUP_URI:-mongodb://offline:${LAB_OFFLINE_PASSWORD:-}@mongo:27017/isolation_lab?authSource=isolation_lab&directConnection=true}
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./probe.py:/lab/probe.py:ro
+    networks:
+      - offline
+    labels:
+      com.pdfinfra.mongo-isolation-lab: "true"
+      com.pdfinfra.stage6-b5: "true"
+
+volumes:
+  mongo_data:
+
+networks:
+  writers:
+    driver: bridge
+  control:
+    driver: bridge
+  offline:
+    driver: bridge
+    internal: true
+  external:
+    driver: bridge
+    internal: true

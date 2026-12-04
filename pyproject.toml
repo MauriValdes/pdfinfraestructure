@@ -8,6 +8,7 @@ requires-python = ">=3.12"
 dev = [
     "httpx>=0.27,<1",
     "pytest>=8.3,<10",
+    "pyyaml>=6,<7",
 ]
 
 [tool.pytest.ini_options]
@@ -18,4 +19,5 @@ markers = [
     "security: pruebas unitarias de salvaguardas y configuración",
     "integration_http: integración HTTP real con el entorno Docker TEST",
     "resilience: pruebas opcionales de indisponibilidad y recuperación",
+    "mongo_isolation: laboratorio Docker desechable 6.9.1.a (opt-in)",
 ]
