@@ -1,0 +1,118 @@
+{
+  "profile": "V3-workers-1",
+  "mode": "D",
+  "rate": "2/s",
+  "duration": "30s",
+  "interruption": null,
+  "attack_elapsed_seconds": 30.157,
+  "requests": 60,
+  "run_elapsed_until_snapshot_seconds": 32.634,
+  "vegeta_report_duration_seconds": 29.500044214,
+  "responses_per_second": 2.0299486429556834,
+  "http_codes": {
+    "202": 60
+  },
+  "transport_errors": {},
+  "http_latency_ms": {
+    "p50": 63.07899449999999,
+    "p95": 194.6655890499997,
+    "p99": 358.56457061999987
+  },
+  "accepted_receipts": 60,
+  "http_receive_throughput_per_second": 2.0299486429556834,
+  "unique_receipt_ids": 60,
+  "expected_unique_checksums": 60,
+  "persisted_unique_documents": 60,
+  "terminal_states": {
+    "completed": 60
+  },
+  "completed_documents_per_second": 1.991,
+  "completion_window_seconds": 30.134,
+  "retries": 0,
+  "queue_depth_peak": 5,
+  "queue_depth_before": 0,
+  "queue_depth_after": 0,
+  "queue_wait_ms": {
+    "p50": 603.5,
+    "p95": 1131.799999999999,
+    "p99": 1713.3099999999993
+  },
+  "created_to_completed_ms": {
+    "p50": 675.0,
+    "p95": 1213.599999999999,
+    "p99": 2036.989999999999
+  },
+  "extraction_duration_ms": null,
+  "ms2_extraction_events_by_replica": {
+    "stage7b1-a27-20261204-extract-service-1": {
+      "extraction_completed": 30,
+      "extraction_failed": 0
+    },
+    "stage7b1-a27-20261204-extract-service-2": {
+      "extraction_completed": 30,
+      "extraction_failed": 0
+    }
+  },
+  "worker_events_by_replica": {
+    "stage7b1-a27-20261204-worker-1": {
+      "events": {
+        "document.processing.started": 60
+      },
+      "finished_outcomes": {}
+    }
+  },
+  "replica_counts_observed": {
+    "extract_service": 2,
+    "worker": 1
+  },
+  "resource_max": {
+    "stage7b1-a27-20261204-traefik-public-1": {
+      "cpu_percent_max": 0.65,
+      "memory_bytes_max": 61918412
+    },
+    "stage7b1-a27-20261204-docker-socket-proxy-1": {
+      "cpu_percent_max": 0.16,
+      "memory_bytes_max": 5915017
+    },
+    "stage7b1-a27-20261204-gateway-service-1": {
+      "cpu_percent_max": 31.6,
+      "memory_bytes_max": 65567457
+    },
+    "stage7b1-a27-20261204-crud-service-1": {
+      "cpu_percent_max": 24.45,
+      "memory_bytes_max": 250190233
+    },
+    "stage7b1-a27-20261204-worker-1": {
+      "cpu_percent_max": 7.47,
+      "memory_bytes_max": 112721920
+    },
+    "stage7b1-a27-20261204-db-1": {
+      "cpu_percent_max": 58.64,
+      "memory_bytes_max": 105591603
+    },
+    "stage7b1-a27-20261204-traefik-internal-1": {
+      "cpu_percent_max": 25.26,
+      "memory_bytes_max": 25836912
+    },
+    "stage7b1-a27-20261204-extract-service-1": {
+      "cpu_percent_max": 23.05,
+      "memory_bytes_max": 173224755
+    },
+    "stage7b1-a27-20261204-extract-service-2": {
+      "cpu_percent_max": 45.74,
+      "memory_bytes_max": 161061273
+    },
+    "stage7b1-a27-20261204-consul-1": {
+      "cpu_percent_max": 2.89,
+      "memory_bytes_max": 78381056
+    }
+  },
+  "resource_sample_count": 7,
+  "host_cpu_percent_max": 23.61,
+  "host_memory_used_bytes_max": 2494230528,
+  "resource_sample_errors": 0,
+  "drained": true,
+  "states_source": "MongoDB document fields; queue_wait=processing_cycle_started_at-created_at; total=completed_at-created_at",
+  "http_source": "Vegeta result stream; response throughput excludes drain phase",
+  "extraction_duration_note": "No reliable per-extraction start/end timestamps are exposed by this candidate; not measured."
+}

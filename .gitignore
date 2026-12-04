@@ -7,7 +7,7 @@
 .env
 .env.*
 !.env.example
-.secrets/consul/
+.secrets/
 
 # --- Control de versiones ---
 .git
