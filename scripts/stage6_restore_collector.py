@@ -95,6 +95,8 @@ def classify_currentop(census: dict, *, identities: dict[tuple[str, str], str]) 
             raise ValueError("currentOp identity/context is incomplete")
         principal = (users[0]["user"], users[0]["db"])
         category = identities.get(principal)
+        if category == "api" and app == "pdf-worker":
+            category = "worker"
         if category not in {"api", "worker", "maintenance", "inspector", "validator"}:
             raise ValueError("currentOp contains an unexpected effective identity")
         if category in {"api", "worker", "maintenance"}:

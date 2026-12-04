@@ -380,6 +380,7 @@ def test_ms2_is_not_discovered_twice_and_internal_traefik_has_no_host_port():
 
 def test_public_traefik_keeps_its_docker_provider_contract():
     public_command = _command_values("traefik-public")
+    public_volumes = _list_values(_service_block("traefik-public"), "volumes")
 
     assert "--providers.docker=true" in public_command
     assert "--providers.docker.exposedbydefault=false" in public_command
@@ -390,6 +391,8 @@ def test_public_traefik_keeps_its_docker_provider_contract():
     ) in public_command
     assert "--entrypoints.web.address=:80" in public_command
     assert "--api=false" in public_command
+    assert "${DOCKER_SOCKET_HOST:-/var/run/docker.sock}:/var/run/docker.sock:ro" in public_volumes
+    assert "/var/run/docker.sock:/var/run/docker.sock:ro" not in public_volumes
     assert "127.0.0.1:${TRAEFIK_PUBLIC_HOST_PORT:-8080}:80" in _list_values(
         _service_block("traefik-public"), "ports"
     )

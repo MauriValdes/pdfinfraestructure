@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1204,6 +1206,34 @@ def test_currentop_classification_uses_effective_identities_and_contexts():
     assert result["inspector_credentials_absent_from_writers"] is True
 
 
+def test_currentop_distinguishes_worker_using_same_least_privilege_app_identity():
+    application = ("pdf_ms3_app", "pdf_database_dev")
+    result = classify_currentop(
+        {
+            "ok": 1,
+            "inprog": [
+                {
+                    "effectiveUsers": [{"user": application[0], "db": application[1]}],
+                    "clientMetadata": {"application": {"name": "pdfcrudservice"}},
+                    "op": "query",
+                    "active": True,
+                },
+                {
+                    "effectiveUsers": [{"user": application[0], "db": application[1]}],
+                    "clientMetadata": {"application": {"name": "pdf-worker"}},
+                    "op": "query",
+                    "active": True,
+                },
+            ],
+        },
+        identities={application: "api"},
+    )
+
+    assert result["api_active"] is True
+    assert result["worker_active"] is True
+    assert result["writer_connections_observed"] == 2
+
+
 def test_empty_currentop_is_not_proof_inspector_credentials_are_absent_from_writers():
     result = classify_currentop(
         {"ok": 1, "inprog": []},
@@ -1279,6 +1309,43 @@ def test_live_probe_currentop_classifier_ignores_only_described_server_threads()
             {("pdf_mongo_inspector", "admin"): "inspector"},
             context_ip="172.31.0.2",
         )
+
+
+def test_live_probe_classifies_worker_by_application_name_with_shared_app_role():
+    source = (
+        Path(__file__)
+        .with_name("mongo_restore_b5")
+        .joinpath("live_probe.py")
+        .read_text(encoding="utf-8")
+    )
+    module = ast.parse(source)
+    function = next(
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and node.name == "classify_currentop"
+    )
+    namespace = {}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "<live_probe>", "exec"), namespace)
+    result = namespace["classify_currentop"](
+        {
+            "ok": 1,
+            "inprog": [
+                {
+                    "client": "172.31.0.2:51000",
+                    "effectiveUsers": [{"user": "pdf_ms3_app", "db": "pdf_database_dev"}],
+                    "clientMetadata": {"application": {"name": "pdf-worker"}},
+                    "op": "query",
+                    "active": True,
+                }
+            ],
+        },
+        {("pdf_ms3_app", "pdf_database_dev"): "api"},
+        context_ip="172.31.0.2",
+    )
+
+    assert result["api_active"] is False
+    assert result["worker_active"] is True
+    assert result["writer_connections_observed"] == 1
 
 
 def test_authenticated_identity_must_match_user_database_and_effective_endpoint():

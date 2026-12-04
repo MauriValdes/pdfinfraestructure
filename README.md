@@ -64,7 +64,7 @@ Integracion/
 
 ```text
 pdfinfraestructure/
-├── docker-compose.integration.yml   # Orquestacion integrada (MS1 + MS3 + MS2 + MongoDB)
+├── docker-compose.integration.yml   # Orquestacion integrada (MS1 + MS3 + worker + MS2 + MongoDB)
 ├── .env.example                     # Variables de ejemplo (sin credenciales reales)
 ├── .gitignore
 ├── README.md
@@ -144,8 +144,22 @@ docker compose -f docker-compose.integration.yml build            # construir im
 docker compose -f docker-compose.integration.yml up -d            # levantar servicios
 ```
 
-Puerto publicado: Traefik público en `127.0.0.1:8080` (`TRAEFIK_PUBLIC_HOST_PORT`).
-MS1, MS2, MS3 y MongoDB no publican puertos al host.
+Puerto publicado: Traefik público en `127.0.0.1:8080` (`TRAEFIK_PUBLIC_HOST_PORT`). El proveedor Docker de Traefik usa `DOCKER_SOCKET_HOST` (por defecto `/var/run/docker.sock`); en un daemon aislado, definirlo al socket de ese daemon para evitar descubrir otros proyectos.
+MS1, MS2, MS3, worker y MongoDB no publican puertos al host. La composición
+integra el worker de forma explícita (`PDF_WORKER_ENABLED=true`) en el mismo
+artefacto de imagen y namespace Mongo de MS3. Usa la identidad de aplicación
+acotada por `pdfinfra_application_v1`; `MONGO_WORKER_URL_DOCKER` usa el mismo
+principal/base con `appName=pdf-worker`, para distinguir la conexión en el censo
+sin ampliar privilegios. El probe Mongo supervisado conserva el
+control de conectividad/censo, pero `MONGO_INSPECTOR_URL_DOCKER` no se hereda
+por el proceso worker. El probe y el worker comparten `db_net` y `proxy_internal`;
+el worker no se conecta directamente a MS2.
+
+En una base desechable nueva, el servicio Mongo inicializa los roles de mínimo
+privilegio con el provisionador versionado. El archivo privado de entorno debe
+definir las tres variables `PROVISION_MONGO_*` requeridas, además de credenciales
+root, aplicación e inspector coherentes. Los scripts de inicialización solo se
+ejecutan al inicializar un volumen vacío; no reconcilian un volumen existente.
 
 Para escalar MS2 manualmente, ejecutar desde `pdfinfraestructure/`:
 
@@ -156,8 +170,11 @@ docker compose -f docker-compose.integration.yml up -d --scale extract-service=3
 docker compose -f docker-compose.integration.yml up -d --scale extract-service=5
 ```
 
-Traefik interno descubre cada contenedor MS2 mediante Docker provider y balancea
-entre sus réplicas saludables. No se configura autoscaling ni Swarm.
+Traefik interno descubre MS2 mediante Consul Catalog, exige checks passing y
+balancea entre réplicas registradas y saludables. El worker usa únicamente el
+endpoint estable `http://traefik-internal:8080`; no se registra como backend
+HTTP ni se conecta directamente al catálogo. No se configura autoscaling ni
+Swarm.
 
 ## Entorno HTTP aislado (MS1 + MS3 + MongoDB)
 

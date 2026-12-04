@@ -323,6 +323,8 @@ def classify_currentop(
             raise RuntimeError("MongoDB currentOp identity/context is ambiguous")
         principal = (users[0].get("user"), users[0].get("db"))
         category = identities.get(principal)
+        if category == "api" and app == "pdf-worker":
+            category = "worker"
         if category not in {"api", "worker", "maintenance", "inspector", "validator"}:
             raise RuntimeError("MongoDB currentOp contains an unexpected identity")
         if category in active:

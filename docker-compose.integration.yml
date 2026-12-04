@@ -27,7 +27,7 @@ services:
     ports:
       - "127.0.0.1:${TRAEFIK_PUBLIC_HOST_PORT:-8080}:80"
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ${DOCKER_SOCKET_HOST:-/var/run/docker.sock}:/var/run/docker.sock:ro
     networks:
       - proxy_public
 
@@ -84,7 +84,7 @@ services:
       - integration_ms2
 
   # ---------------------------------------------------------------------------
-  # 1. MongoDB — única persistencia; aislado en db_net (solo MS3)
+  # 1. MongoDB — única persistencia; aislado en db_net (MS3 + worker)
   # ---------------------------------------------------------------------------
   db:
     image: mongo:8.0
@@ -92,10 +92,22 @@ services:
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME}
       MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD}
+      MONGO_INITDB_DATABASE: admin
+      PROVISION_MONGO_ROLE_MATRIX_JSON: ${PROVISION_MONGO_ROLE_MATRIX_JSON:?Provide the approved least-privilege role matrix}
+      PROVISION_MONGO_CONFIG_JSON: ${PROVISION_MONGO_CONFIG_JSON:?Provide the disposable Mongo namespace config}
+      PROVISION_MONGO_PASSWORDS_JSON: ${PROVISION_MONGO_PASSWORDS_JSON:?Provide disposable Mongo identity secrets}
     volumes:
       - mongo_data:/data/db
+      - ./tests/mongo_restore_b5/init-provisioned-roles.js:/docker-entrypoint-initdb.d/10-integrated-roles.js:ro
+      - ./scripts/provision_mongo_users.js:/fixture/provision_mongo_users.js:ro
     healthcheck:
-      test: ["CMD-SHELL", "mongosh --eval 'db.runCommand(\"ping\").ok' --quiet"]
+      test:
+        - CMD-SHELL
+        - >-
+          mongosh --quiet --eval 'const admin=db.getSiblingDB("admin");
+          if (!admin.auth(process.env.MONGO_INITDB_ROOT_USERNAME,
+          process.env.MONGO_INITDB_ROOT_PASSWORD)) quit(1);
+          quit(admin.runCommand({ping: 1}).ok ? 0 : 1)'
       interval: 10s
       timeout: 5s
       retries: 5
@@ -163,7 +175,8 @@ services:
       context: ../pdfcrudservice
       dockerfile: Dockerfile
     restart: unless-stopped
-    entrypoint: ["python", "/opt/pdfinfra_mongo_probe.py", "supervise"]
+    entrypoint: ["uv", "run", "--no-sync", "python", "/opt/pdfinfra_mongo_probe.py", "supervise"]
+    command: ["uv", "run", "--no-sync", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000"]
     volumes:
       - ./scripts/mongo_network_probe.py:/opt/pdfinfra_mongo_probe.py:ro
     depends_on:
@@ -211,6 +224,44 @@ services:
           memory: 128M
 
   # ---------------------------------------------------------------------------
+  # MS3 worker — durable async processing; shared least-privilege application
+  # identity and database, with the Mongo census probe supervised in-process.
+  # ---------------------------------------------------------------------------
+  worker:
+    image: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}-crud-service
+    build:
+      context: ../pdfcrudservice
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    entrypoint: ["uv", "run", "--no-sync", "python", "/opt/pdfinfra_mongo_probe.py", "supervise"]
+    command: ["uv", "run", "--no-sync", "python", "-m", "src.worker"]
+    volumes:
+      - ./scripts/mongo_network_probe.py:/opt/pdfinfra_mongo_probe.py:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      MONGO_URL: "${MONGO_WORKER_URL_DOCKER:?Defina MONGO_WORKER_URL_DOCKER en el archivo .env}"
+      MONGO_INSPECTOR_URL: "${MONGO_INSPECTOR_URL_DOCKER:?Defina MONGO_INSPECTOR_URL_DOCKER en el archivo .env}"
+      MONGO_DB_DEV: ${MONGO_DB_DEV:-pdf_database_dev}
+      MONGO_COLLECTION: ${MONGO_COLLECTION:-processed_pdfs}
+      EXTRACT_SERVICE_URL: ${EXTRACT_SERVICE_URL_DOCKER:-http://traefik-internal:8080}
+      PDF_WORKER_ENABLED: "true"
+      PDF_WORKER_MS2_TIMEOUT_SECONDS: ${PDF_WORKER_MS2_TIMEOUT_SECONDS:-40}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    networks:
+      - db_net
+      - proxy_internal
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 512M
+        reservations:
+          cpus: '0.25'
+          memory: 128M
+
+  # ---------------------------------------------------------------------------
   # MS3 maintenance online — opt-in, Mongo-only, no HTTP/worker integrations
   # ---------------------------------------------------------------------------
   maintenance:
@@ -219,7 +270,7 @@ services:
       context: ../pdfcrudservice
       dockerfile: Dockerfile
     profiles: ["maintenance"]
-    entrypoint: ["python", "/opt/pdfinfra_mongo_probe.py", "supervise"]
+    entrypoint: ["uv", "run", "--no-sync", "python", "/opt/pdfinfra_mongo_probe.py", "supervise"]
     volumes:
       - ./scripts/mongo_network_probe.py:/opt/pdfinfra_mongo_probe.py:ro
     command: ["uv", "run", "--no-sync", "python", "-m", "src.maintenance.entrypoint"]
