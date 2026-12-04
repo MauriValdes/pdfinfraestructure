@@ -16,23 +16,82 @@ name: ${COMPOSE_PROJECT_NAME:-pdfinfraestructure}
 
 services:
   traefik-public:
-    image: traefik:v3.7.13
+    image: traefik:v3.7.16
     restart: unless-stopped
     command:
       - "--providers.docker=true"
+      - "--providers.docker.endpoint=tcp://docker-socket-proxy:2375"
       - "--providers.docker.exposedbydefault=false"
       - "--providers.docker.constraints=Label(`proxy.scope`,`public`) && Label(`com.docker.compose.project`,`${COMPOSE_PROJECT_NAME:-pdfinfraestructure}`)"
-      - "--entrypoints.web.address=:80"
+      - "--entrypoints.web.address=:8080"
       - "--api=false"
     ports:
-      - "127.0.0.1:${TRAEFIK_PUBLIC_HOST_PORT:-8080}:80"
+      - "127.0.0.1:${TRAEFIK_PUBLIC_HOST_PORT:-8080}:8080"
+    user: "65532:65532"
+    networks:
+      - proxy_public
+      - docker_api
+    depends_on:
+      docker-socket-proxy:
+        condition: service_started
+
+  # Docker API allowlist for Traefik discovery. The proxy alone sees the
+  # daemon socket; GET-only API access excludes container control/exec/mutation.
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.0
+    restart: unless-stopped
+    user: "99:99"
+    group_add:
+      - "106"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - >-
+        sed -e 's|$${BIND_CONFIG}|:2375|'
+        -e '/server-state-file/d'
+        /usr/local/etc/haproxy/haproxy.cfg.template
+        > /tmp/haproxy.cfg &&
+        exec haproxy -W -db -p /tmp/haproxy.pid -f /tmp/haproxy.cfg
+    environment:
+      AUTH: "0"
+      BUILD: "0"
+      COMMIT: "0"
+      CONFIGS: "0"
+      CONTAINERS: "1"
+      DISTRIBUTION: "0"
+      EVENTS: "1"
+      EXEC: "0"
+      GRPC: "0"
+      IMAGES: "0"
+      INFO: "1"
+      NETWORKS: "1"
+      NODES: "0"
+      PING: "1"
+      PLUGINS: "0"
+      POST: "0"
+      SECRETS: "0"
+      SERVICES: "0"
+      SESSION: "0"
+      SWARM: "0"
+      SYSTEM: "0"
+      TASKS: "0"
+      VERSION: "1"
+      VOLUMES: "0"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+      - /run:rw,noexec,nosuid,size=4m
+      - /var/lib/haproxy:rw,noexec,nosuid,size=4m
     volumes:
       - ${DOCKER_SOCKET_HOST:-/var/run/docker.sock}:/var/run/docker.sock:ro
     networks:
-      - proxy_public
+      - docker_api
 
   traefik-internal:
-    image: traefik:v3.7.13
+    image: traefik:v3.7.16
     restart: unless-stopped
     command:
       - "--providers.consulcatalog=true"
@@ -48,6 +107,7 @@ services:
       - "--api=false"
     environment:
       CONSUL_HTTP_TOKEN: ${CONSUL_TRAEFIK_TOKEN:?Set CONSUL_TRAEFIK_TOKEN}
+    user: "65532:65532"
     volumes:
       - ${CONSUL_TLS_HOST_DIR}/ca.pem:/consul/tls/ca.pem:ro
       - ./traefik/internal-fallback.yml:/etc/traefik/dynamic/internal-fallback.yml:ro
@@ -59,7 +119,9 @@ services:
   # Consul — catálogo interno; sin publicación de API ni dependencia de arranque
   # ---------------------------------------------------------------------------
   consul:
-    image: hashicorp/consul:2.1.0
+    # 2.1.1 fixes Consul ACL/JWK/Go advisories; UBI avoids vulnerable Brotli
+    # pulled into the Alpine image through curl and not used by Consul itself.
+    image: hashicorp/consul:2.1.1-ubi
     restart: unless-stopped
     command: ["agent", "-config-file=/consul/config/server.hcl"]
     volumes:
@@ -387,6 +449,9 @@ services:
 # Redes: cada proxy y servicio solo comparte las redes necesarias para su flujo.
 # -----------------------------------------------------------------------------
 networks:
+  docker_api:
+    driver: bridge
+    internal: true
   proxy_public:
     driver: bridge
   app_net:
