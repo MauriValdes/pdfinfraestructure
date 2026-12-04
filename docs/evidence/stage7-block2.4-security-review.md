@@ -114,6 +114,13 @@ fuente no confiable para URI/identificadores, esta evaluación deja de aplicar.
   integración activo no es el proyecto aislado `pdf-http-test`.
 - No se ejecutaron Vegeta ni B5.1–B5.3. Las pruebas completas usan un Mongo
   desechable separado; no leen ni borran los datos del stack integrado.
+- El stack integrado se recuperó recreando únicamente `db`, `crud-service` y
+  `worker` tras detectar referencias a una red Docker obsoleta; no se eliminaron
+  volúmenes. Compose reporta saludables Mongo, CRUD, Gateway, Extract y Consul;
+  Worker está en ejecución. CRUD y Worker corren como `10001:10001`, con
+  memoria limitada a 512 MiB. El socket proxy mantiene `POST/EXEC/START/STOP`
+  deshabilitados, `CONTAINERS/NETWORKS/EVENTS/INFO` habilitados y los demás
+  grupos denegados según su allowlist efectiva.
 - **Cierre técnico sin findings bloqueantes identificados.** El Critical de
   Mongo es no aplicable a `gosu`; los High residuales se limitan a componentes
   auxiliares/configuración no usada o dependencias de SO no alcanzables en la
